@@ -1,0 +1,16 @@
+# pessoal: nunca vai para o GitHub
+.env
+.env.*
+!.env.example
+.notas/
+HANDOFF*.md
+*.log
+/testes/
+/run/
+
+# gerado ao compilar
+/target/
+*.exe
+*.exe.old
+*.exe.new
+__pycache__/

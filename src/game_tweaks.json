@@ -1,0 +1,317 @@
+[
+ {
+  "id": "game-mode",
+  "name": "Ativar Modo de Jogo",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\GameBar",
+    "name": "AutoGameModeEnabled",
+    "vtype": "DWord",
+    "on": 1
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\GameBar",
+    "name": "AllowAutoGameMode",
+    "vtype": "DWord",
+    "on": 1
+   }
+  ]
+ },
+ {
+  "id": "game-xbox-gamebar",
+  "name": "Desativar a Xbox Game Bar",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+    "name": "AppCaptureEnabled",
+    "vtype": "DWord",
+    "on": 0
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "System\\GameConfigStore",
+    "name": "GameDVR_Enabled",
+    "vtype": "DWord",
+    "on": 0
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\GameBar",
+    "name": "UseNexusForGameBarEnabled",
+    "vtype": "DWord",
+    "on": 0
+   }
+  ]
+ },
+ {
+  "id": "game-mode-notifs",
+  "name": "Desativar Notificações do Modo de Jogo",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\GameBar",
+    "name": "ShowStartupPanel",
+    "vtype": "DWord",
+    "on": 0
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "SOFTWARE\\Microsoft\\GameBar",
+    "name": "GamePanelStartupTipIndex",
+    "vtype": "DWord",
+    "on": 3
+   }
+  ]
+ },
+ {
+  "id": "game-mouse-accel",
+  "name": "Desativar Aceleração do Mouse",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "MouseSpeed",
+    "vtype": "String",
+    "on": "0"
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "MouseThreshold1",
+    "vtype": "String",
+    "on": "0"
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "MouseThreshold2",
+    "vtype": "String",
+    "on": "0"
+   }
+  ]
+ },
+ {
+  "id": "game-game-dvr",
+  "name": "Desativar a Gravação em Segundo Plano (Capturas)",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+    "name": "HistoricalCaptureEnabled",
+    "vtype": "DWord",
+    "on": 0
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+    "name": "AppCaptureEnabled",
+    "vtype": "DWord",
+    "on": 0
+   }
+  ]
+ },
+ {
+  "id": "game-linear-mouse",
+  "name": "Entrada de Mouse Linear",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "MouseSensitivity",
+    "vtype": "String",
+    "on": "10"
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "SmoothMouseXCurve",
+    "vtype": "Binary",
+    "on": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     192,
+     204,
+     12,
+     0,
+     0,
+     0,
+     0,
+     0,
+     128,
+     153,
+     25,
+     0,
+     0,
+     0,
+     0,
+     0,
+     64,
+     102,
+     38,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     51,
+     51,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Mouse",
+    "name": "SmoothMouseYCurve",
+    "vtype": "Binary",
+    "on": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     56,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     112,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     168,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     224,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ {
+  "id": "game-filter-keys",
+  "name": "Desativar as Teclas de Filtragem",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Accessibility\\Keyboard Response",
+    "name": "Flags",
+    "vtype": "String",
+    "on": "122"
+   }
+  ]
+ },
+ {
+  "id": "game-sticky-keys",
+  "name": "Desativar o Atalho das Teclas de Aderência",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Accessibility\\StickyKeys",
+    "name": "Flags",
+    "vtype": "String",
+    "on": "506"
+   }
+  ]
+ },
+ {
+  "id": "game-toggle-keys",
+  "name": "Desativar o Som das Teclas de Alternância",
+  "ops": [
+   {
+    "kind": "registry",
+    "root": "HKCU",
+    "path": "Control Panel\\Accessibility\\ToggleKeys",
+    "name": "Flags",
+    "vtype": "String",
+    "on": "58"
+   }
+  ]
+ },
+ {
+  "id": "par-refresh-max",
+  "name": "Monitor na taxa de atualização máxima",
+  "ops": [
+   {
+    "kind": "command",
+    "scope": "user",
+    "apply": [
+     "if(-not ('GDDisp.Native' -as [type])){ Add-Type -TypeDefinition @'\nusing System; using System.Runtime.InteropServices;\nnamespace GDDisp {\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName; public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra; public int dmFields; public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput; public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName; public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency; public int dmICMMethod; public int dmICMIntent; public int dmMediaType; public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight; }\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DISPLAY_DEVICE { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey; }\npublic static class Native {\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int flags);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr lp);\n public static DEVMODE New() { DEVMODE d = new DEVMODE(); d.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)); return d; }\n public static string[] Active() { var l = new System.Collections.Generic.List<string>(); for (int i = 0; ; i++) { DISPLAY_DEVICE dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(dd); if (!EnumDisplayDevices(null, i, ref dd, 0)) break; if ((dd.StateFlags & 1) != 0) l.Add(dd.DeviceName); } return l.ToArray(); }\n public static int Current(string dev) { DEVMODE d = New(); EnumDisplaySettings(dev, -1, ref d); return d.dmDisplayFrequency; }\n public static int Max(string dev) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); int best = c.dmDisplayFrequency; for (int i = 0; ; i++) { DEVMODE d = New(); if (!EnumDisplaySettings(dev, i, ref d)) break; if (d.dmPelsWidth == c.dmPelsWidth && d.dmPelsHeight == c.dmPelsHeight && d.dmBitsPerPel == c.dmBitsPerPel && d.dmDisplayFrequency > best) best = d.dmDisplayFrequency; } return best; }\n public static int Set(string dev, int hz) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); if (c.dmDisplayFrequency == hz) return 0; c.dmDisplayFrequency = hz; c.dmFields = 0x400000; return ChangeDisplaySettingsEx(dev, ref c, IntPtr.Zero, 1, IntPtr.Zero); }\n} }\n'@ }; $k='HKCU:\\Software\\GreenDragonTweaks'+'\\RefreshRate'; if(-not(Test-Path $k)){New-Item -Path $k -Force | Out-Null}; foreach($d in [GDDisp.Native]::Active()){ $cur=[GDDisp.Native]::Current($d); $max=[GDDisp.Native]::Max($d); $n=($d -replace '[^A-Za-z0-9]',''); if($null -eq (Get-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue)){ Set-ItemProperty -Path $k -Name $n -Value $cur -Type DWord -Force }; if($max -gt $cur){ [void][GDDisp.Native]::Set($d,$max) } }"
+    ],
+    "revert": [
+     "if(-not ('GDDisp.Native' -as [type])){ Add-Type -TypeDefinition @'\nusing System; using System.Runtime.InteropServices;\nnamespace GDDisp {\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName; public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra; public int dmFields; public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput; public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName; public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency; public int dmICMMethod; public int dmICMIntent; public int dmMediaType; public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight; }\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DISPLAY_DEVICE { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey; }\npublic static class Native {\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int flags);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr lp);\n public static DEVMODE New() { DEVMODE d = new DEVMODE(); d.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)); return d; }\n public static string[] Active() { var l = new System.Collections.Generic.List<string>(); for (int i = 0; ; i++) { DISPLAY_DEVICE dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(dd); if (!EnumDisplayDevices(null, i, ref dd, 0)) break; if ((dd.StateFlags & 1) != 0) l.Add(dd.DeviceName); } return l.ToArray(); }\n public static int Current(string dev) { DEVMODE d = New(); EnumDisplaySettings(dev, -1, ref d); return d.dmDisplayFrequency; }\n public static int Max(string dev) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); int best = c.dmDisplayFrequency; for (int i = 0; ; i++) { DEVMODE d = New(); if (!EnumDisplaySettings(dev, i, ref d)) break; if (d.dmPelsWidth == c.dmPelsWidth && d.dmPelsHeight == c.dmPelsHeight && d.dmBitsPerPel == c.dmBitsPerPel && d.dmDisplayFrequency > best) best = d.dmDisplayFrequency; } return best; }\n public static int Set(string dev, int hz) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); if (c.dmDisplayFrequency == hz) return 0; c.dmDisplayFrequency = hz; c.dmFields = 0x400000; return ChangeDisplaySettingsEx(dev, ref c, IntPtr.Zero, 1, IntPtr.Zero); }\n} }\n'@ }; $k='HKCU:\\Software\\GreenDragonTweaks'+'\\RefreshRate'; if(Test-Path $k){ foreach($d in [GDDisp.Native]::Active()){ $n=($d -replace '[^A-Za-z0-9]',''); $v=(Get-ItemProperty -Path $k -Name $n -ErrorAction SilentlyContinue).$n; if($v){ [void][GDDisp.Native]::Set($d,[int]$v) } }; Remove-Item -Path $k -Recurse -Force -ErrorAction SilentlyContinue }"
+    ],
+    "detect": "if(-not ('GDDisp.Native' -as [type])){ Add-Type -TypeDefinition @'\nusing System; using System.Runtime.InteropServices;\nnamespace GDDisp {\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName; public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra; public int dmFields; public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput; public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName; public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency; public int dmICMMethod; public int dmICMIntent; public int dmMediaType; public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight; }\n[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DISPLAY_DEVICE { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey; }\npublic static class Native {\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int flags);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);\n [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr lp);\n public static DEVMODE New() { DEVMODE d = new DEVMODE(); d.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)); return d; }\n public static string[] Active() { var l = new System.Collections.Generic.List<string>(); for (int i = 0; ; i++) { DISPLAY_DEVICE dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(dd); if (!EnumDisplayDevices(null, i, ref dd, 0)) break; if ((dd.StateFlags & 1) != 0) l.Add(dd.DeviceName); } return l.ToArray(); }\n public static int Current(string dev) { DEVMODE d = New(); EnumDisplaySettings(dev, -1, ref d); return d.dmDisplayFrequency; }\n public static int Max(string dev) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); int best = c.dmDisplayFrequency; for (int i = 0; ; i++) { DEVMODE d = New(); if (!EnumDisplaySettings(dev, i, ref d)) break; if (d.dmPelsWidth == c.dmPelsWidth && d.dmPelsHeight == c.dmPelsHeight && d.dmBitsPerPel == c.dmBitsPerPel && d.dmDisplayFrequency > best) best = d.dmDisplayFrequency; } return best; }\n public static int Set(string dev, int hz) { DEVMODE c = New(); EnumDisplaySettings(dev, -1, ref c); if (c.dmDisplayFrequency == hz) return 0; c.dmDisplayFrequency = hz; c.dmFields = 0x400000; return ChangeDisplaySettingsEx(dev, ref c, IntPtr.Zero, 1, IntPtr.Zero); }\n} }\n'@ }; $ok=$true; foreach($d in [GDDisp.Native]::Active()){ if([GDDisp.Native]::Current($d) -lt [GDDisp.Native]::Max($d)){ $ok=$false } }; $ok"
+   }
+  ]
+ },
+ {
+  "id": "gd2-windowed-opt",
+  "name": "Otimizações para jogos em janela",
+  "ops": [
+   {
+    "kind": "command",
+    "scope": "user",
+    "apply": [
+     "$k='HKCU:\\Software\\Microsoft\\DirectX\\UserGpuPreferences'; if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }\n$cur = [string](Get-ItemProperty -Path $k -Name DirectXUserGlobalSettings -ErrorAction SilentlyContinue).DirectXUserGlobalSettings\n$pairs = [ordered]@{}; foreach ($p in ($cur -split ';')) { if ($p -match '^\\s*([^=]+)=(.*)$') { $pairs[$Matches[1].Trim()] = $Matches[2].Trim() } }\n$pairs['SwapEffectUpgradeEnable'] = '1'\n$s = (($pairs.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ';') + ';'\nSet-ItemProperty -Path $k -Name DirectXUserGlobalSettings -Value $s -Type String"
+    ],
+    "revert": [
+     "$k='HKCU:\\Software\\Microsoft\\DirectX\\UserGpuPreferences'\n$cur = [string](Get-ItemProperty -Path $k -Name DirectXUserGlobalSettings -ErrorAction SilentlyContinue).DirectXUserGlobalSettings\nif ($cur) {\n  $pairs = [ordered]@{}; foreach ($p in ($cur -split ';')) { if ($p -match '^\\s*([^=]+)=(.*)$') { $pairs[$Matches[1].Trim()] = $Matches[2].Trim() } }\n  $pairs.Remove('SwapEffectUpgradeEnable')\n  if ($pairs.Count) { Set-ItemProperty -Path $k -Name DirectXUserGlobalSettings -Value ((($pairs.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ';') + ';') -Type String }\n  else { Remove-ItemProperty -Path $k -Name DirectXUserGlobalSettings -ErrorAction SilentlyContinue }\n}"
+    ],
+    "detect": "try { ([string](Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\DirectX\\UserGpuPreferences' -Name DirectXUserGlobalSettings -ErrorAction Stop).DirectXUserGlobalSettings) -match '(^|;)\\s*SwapEffectUpgradeEnable=1\\s*(;|$)' } catch { $false }",
+    "naIf": "[Environment]::OSVersion.Version.Build -lt 22000"
+   }
+  ]
+ }
+]

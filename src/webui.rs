@@ -1,0 +1,392 @@
+//! The settings window. It has no system title bar: the page draws its own, and a thin native
+//! border around the page provides resizing. WebView2 exists only while this window is open,
+//! so closing it frees the browser processes.
+use crate::platform::{app_icon, hinstance, wide};
+use std::cell::RefCell;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::*;
+use windows::core::{w, Interface, HSTRING, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const PAGE: &[u8] = include_bytes!("ui/index.html");
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+const HOME: &str = "https://crosshairgreendragon.local/index.html";
+/// Page background, shown in the resize border and before the page paints.
+const BACKGROUND: (u8, u8, u8) = (0x09, 0x0D, 0x0B);
+const BORDER_DIP: i32 = 5;
+
+#[derive(Default)]
+struct Ui {
+    hwnd: HWND,
+    controller: Option<ICoreWebView2Controller>,
+    webview: Option<ICoreWebView2>,
+}
+
+thread_local! {
+    static UI: RefCell<Ui> = RefCell::new(Ui::default());
+}
+
+fn border(hwnd: HWND) -> i32 {
+    BORDER_DIP * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
+}
+
+fn on_size(hwnd: HWND) {
+    let ctl = UI.with(|u| u.borrow().controller.clone());
+    if let Some(ctl) = ctl {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut r);
+            if !IsZoomed(hwnd).as_bool() {
+                let b = border(hwnd);
+                r = RECT { left: b, top: b, right: r.right - b, bottom: r.bottom - b };
+            }
+            let _ = ctl.SetBounds(r);
+        }
+    }
+}
+
+fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+        if IsZoomed(hwnd).as_bool() {
+            return LRESULT(HTCLIENT as isize);
+        }
+    }
+    let b = border(hwnd);
+    let (left, right, top, bottom) = (x < r.left + b, x >= r.right - b, y < r.top + b, y >= r.bottom - b);
+    let code = match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTLEFT,
+        (_, true, ..) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => HTCLIENT,
+    };
+    LRESULT(code as isize)
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Background test mode: this window must never become the active one. Clicks do not activate it, and
+    // if it is activated anyway (the browser control asks for focus), focus goes straight back.
+    if crate::sys::background() {
+        match m {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ACTIVATE if (wp.0 & 0xFFFF) != 0 => {
+                crate::sys::give_back_foreground();
+                return LRESULT(0);
+            }
+            WM_NCACTIVATE => return LRESULT(1),
+            _ => {}
+        }
+    }
+    match m {
+        // Removes the system frame while keeping snap, shadow and the maximize animation.
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            if IsZoomed(h).as_bool() {
+                let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let dpi = GetDpiForWindow(h);
+                let f = windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let r = &mut params.rgrc[0];
+                r.left += f;
+                r.top += f;
+                r.right -= f;
+                r.bottom -= f;
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => hit_test(h, lp),
+        WM_SIZE => {
+            on_size(h);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp.0 as *mut MINMAXINFO);
+            info.ptMinTrackSize = POINT { x: 1040, y: 680 };
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            crate::app::on_window_close();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+pub fn is_open() -> bool {
+    UI.with(|u| !u.borrow().hwnd.is_invalid())
+}
+
+pub fn hwnd() -> HWND {
+    UI.with(|u| u.borrow().hwnd)
+}
+
+pub fn focus() {
+    let h = hwnd();
+    if !h.is_invalid() {
+        let cmd = if unsafe { IsIconic(h) }.as_bool() { SW_RESTORE } else { SW_SHOW };
+        crate::sys::show_window(h, cmd);
+    }
+}
+
+pub fn begin_drag() {
+    let h = hwnd();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+        }
+    }
+}
+
+pub fn minimize() {
+    // SW_MINIMIZE activates the next window in the stack; in background mode nothing may change activation.
+    let cmd = if crate::sys::background() { SW_SHOWMINNOACTIVE } else { SW_MINIMIZE };
+    unsafe {
+        let _ = ShowWindow(hwnd(), cmd);
+    }
+}
+
+pub fn toggle_maximize() {
+    // Maximize and restore both activate the window: skipped in background mode.
+    if crate::sys::background() {
+        return;
+    }
+    let h = hwnd();
+    unsafe {
+        let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+    }
+}
+
+thread_local! {
+    static RESTORE: std::cell::Cell<Option<RECT>> = const { std::cell::Cell::new(None) };
+}
+
+/// Covers the whole monitor (monitor test) and restores the previous size afterwards.
+pub fn set_fullscreen(on: bool) {
+    let h = hwnd();
+    if h.is_invalid() {
+        return;
+    }
+    unsafe {
+        if on {
+            if RESTORE.with(|r| r.get()).is_some() {
+                return;
+            }
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(h, &mut wr);
+            RESTORE.with(|r| r.set(Some(wr)));
+            let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
+            if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let m = mi.rcMonitor;
+                if IsZoomed(h).as_bool() && !crate::sys::background() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let z = if crate::sys::background() { HWND_BOTTOM } else { HWND_TOPMOST };
+                let _ = SetWindowPos(h, Some(z), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            }
+        } else if let Some(r) = RESTORE.with(|r| r.take()) {
+            if crate::sys::background() {
+                let _ = SetWindowPos(h, Some(HWND_BOTTOM), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            } else {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+            }
+        }
+    }
+}
+
+pub fn open() {
+    if is_open() {
+        focus();
+        return;
+    }
+    unsafe {
+        let (r, g, b) = BACKGROUND;
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: hinstance(),
+            lpszClassName: w!("CrosshairGreenDragonWindow"),
+            hIcon: app_icon(GetSystemMetrics(SM_CXICON)),
+            hIconSm: app_icon(GetSystemMetrics(SM_CXSMICON)),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(CreateSolidBrush(COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)).0),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
+        let (w_, h_) = (1280 * dpi / 96, 820 * dpi / 96);
+        crate::sys::remember_foreground();
+        let Ok(hwnd) = CreateWindowExW(
+            // Background test mode: a window Windows never activates, so it cannot take focus from a game.
+            if crate::sys::background() { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) },
+            w!("CrosshairGreenDragonWindow"),
+            w!("Crosshair Green Dragon"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w_,
+            h_,
+            None,
+            None,
+            Some(hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        UI.with(|u| u.borrow_mut().hwnd = hwnd);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        crate::sys::show_window(hwnd, SW_SHOW);
+
+        let data = std::env::var("LOCALAPPDATA").map(|d| format!(r"{d}\CrosshairGreenDragon\WebView2")).unwrap_or_default();
+        let folder = wide(&data);
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+            if result.is_err() || env.is_none() {
+                fail();
+                return Ok(());
+            }
+            let env = env.unwrap();
+            let env2 = env.clone();
+            let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, ctl| {
+                if result.is_err() || ctl.is_none() {
+                    fail();
+                    return Ok(());
+                }
+                setup(env2.clone(), ctl.unwrap());
+                Ok(())
+            }));
+            let target = hwnd;
+            let _ = env.CreateCoreWebView2Controller(target, &handler);
+            Ok(())
+        }));
+        // Test copy only: the automated tests drive the page through a local debugging port. Newer WebView2
+        // runtimes ignore WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, so it is passed through the official option.
+        // The normal program never opens a port.
+        let options: Option<ICoreWebView2EnvironmentOptions> = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+            Ok(args) if crate::sys::background() && !args.is_empty() => {
+                let o = CoreWebView2EnvironmentOptions::default();
+                o.set_additional_browser_arguments(args);
+                Some(o.into())
+            }
+            _ => None,
+        };
+        let result = CreateCoreWebView2EnvironmentWithOptions(windows::core::PCWSTR::null(), windows::core::PCWSTR(folder.as_ptr()), options.as_ref(), &handler);
+        if result.is_err() {
+            fail();
+        }
+    }
+}
+
+fn fail() {
+    close();
+    crate::platform::message_box(
+        "A interface precisa do Microsoft Edge WebView2 Runtime, que não foi encontrado.\n\nInstale-o pelo site da Microsoft. A mira continua funcionando pela bandeja do sistema.",
+    );
+}
+
+fn setup(env: ICoreWebView2Environment, ctl: ICoreWebView2Controller) {
+    unsafe {
+        let Ok(web) = ctl.CoreWebView2() else {
+            fail();
+            return;
+        };
+        if let Ok(c2) = ctl.cast::<ICoreWebView2Controller2>() {
+            let (r, g, b) = BACKGROUND;
+            let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b });
+        }
+        if let Ok(s) = web.Settings() {
+            let dev = std::env::var("CROSSHAIRGREENDRAGON_DEV").is_ok();
+            let _ = s.SetAreDefaultContextMenusEnabled(dev);
+            let _ = s.SetAreDevToolsEnabled(dev);
+            let _ = s.SetIsStatusBarEnabled(false);
+            let _ = s.SetIsZoomControlEnabled(false);
+            if let Ok(s3) = s.cast::<ICoreWebView2Settings3>() {
+                let _ = s3.SetAreBrowserAcceleratorKeysEnabled(dev);
+            }
+        }
+
+        let _ = web.AddWebResourceRequestedFilter(&HSTRING::from("https://crosshairgreendragon.local/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        let mut token = 0i64;
+        let _ = web.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut uri = PWSTR::null();
+                    if let Ok(req) = args.Request() {
+                        let _ = req.Uri(&mut uri);
+                    }
+                    let path = if uri.is_null() { String::new() } else { CoTaskMemPWSTR::from(uri).to_string() };
+                    let (body, kind) = if path.ends_with("/logo.png") { (LOGO, "image/png") } else { (PAGE, "text/html; charset=utf-8") };
+                    let stream = SHCreateMemStream(Some(body));
+                    let header = format!("Content-Type: {kind}");
+                    if let Ok(resp) = env.CreateWebResourceResponse(stream.as_ref(), 200, &HSTRING::from("OK"), &HSTRING::from(header)) {
+                        let _ = args.SetResponse(&resp);
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        let _ = web.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut msg = PWSTR::null();
+                    if args.WebMessageAsJson(&mut msg).is_ok() {
+                        let text = CoTaskMemPWSTR::from(msg).to_string();
+                        crate::app::on_ui_message(&text);
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        let _ = ctl.SetIsVisible(true);
+        crate::sys::give_back_foreground();
+        let hwnd = hwnd();
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            u.controller = Some(ctl);
+            u.webview = Some(web.clone());
+        });
+        on_size(hwnd);
+        let _ = web.Navigate(&HSTRING::from(HOME));
+    }
+}
+
+pub fn post(json: String) {
+    let web = UI.with(|u| u.borrow().webview.clone());
+    if let Some(web) = web {
+        unsafe {
+            let _ = web.PostWebMessageAsJson(&HSTRING::from(json));
+        }
+    }
+}
+
+/// Destroys the window and the browser engine. Only the native overlay stays alive.
+pub fn close() {
+    let (hwnd, ctl) = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.webview = None;
+        (std::mem::take(&mut u.hwnd), u.controller.take())
+    });
+    if let Some(ctl) = ctl {
+        unsafe {
+            let _ = ctl.Close();
+        }
+    }
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
