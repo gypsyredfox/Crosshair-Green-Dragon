@@ -105,7 +105,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_NCHITTEST => hit_test(h, lp),
+        // Back in use: before anything is drawn, so there is no blank page.
+        WM_ACTIVATE if (wp.0 & 0xFFFF) != 0 => {
+            wake();
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_SIZE => {
+            if wp.0 as u32 != SIZE_MINIMIZED {
+                wake();
+            }
             on_size(h);
             LRESULT(0)
         }
@@ -119,6 +127,91 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+/// Seconds without the window in use before the interface gives its memory back.
+const REST_AFTER: u32 = 15;
+/// Seconds until the browser engine is closed altogether (the window stays, and the page comes back when it is used).
+const UNLOAD_AFTER: u32 = 60;
+
+thread_local! {
+    static UNUSED_FOR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Page to go back to; Some while the engine is closed or just coming back.
+    static UNLOADED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called once a second. A window left open behind a game, or minimized, keeps only what it needs: first the browser
+/// engine is told to shrink (a minimized page also stops drawing), then it is closed. Using the window brings it back.
+pub fn rest_when_unused() {
+    if !is_open() {
+        return;
+    }
+    let h = hwnd();
+    if unsafe { GetForegroundWindow() } == h {
+        wake();
+        return;
+    }
+    let n = UNUSED_FOR.with(|u| {
+        u.set(u.get().saturating_add(1));
+        u.get()
+    });
+    if n == REST_AFTER {
+        set_resting(true);
+    }
+    // The page answers "rest" only when nothing would be lost (no editor open, no download, no question pending),
+    // so it is asked again every minute. The test copy is never in front: it only unloads when a test asks.
+    if n % UNLOAD_AFTER == 0 && (!crate::sys::background() || std::env::var("CGD_TEST_REST").is_ok()) {
+        post(r#"{"ev":"mayRest"}"#.into());
+    }
+}
+
+/// Closes the browser engine and keeps the window, if it is still unused.
+pub fn unload(page: &str) {
+    if UNUSED_FOR.with(|u| u.get()) < REST_AFTER {
+        return;
+    }
+    let ctl = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.webview = None;
+        u.controller.take()
+    });
+    if let Some(ctl) = ctl {
+        UNLOADED.with(|p| *p.borrow_mut() = Some(page.to_string()));
+        unsafe {
+            let _ = ctl.Close();
+        }
+    }
+}
+
+/// The page the window was showing before the engine was closed (asked once, when the new page is ready).
+pub fn page_to_restore() -> Option<String> {
+    UNLOADED.with(|p| p.borrow_mut().take())
+}
+
+fn wake() {
+    if UNUSED_FOR.with(|u| u.replace(0)) >= REST_AFTER {
+        let closed = UI.with(|u| u.borrow().controller.is_none()) && UNLOADED.with(|p| p.borrow().is_some());
+        if closed {
+            create_view(hwnd());
+        } else {
+            set_resting(false);
+        }
+    }
+}
+
+fn set_resting(on: bool) {
+    let (web, ctl, h) = UI.with(|u| {
+        let u = u.borrow();
+        (u.webview.clone(), u.controller.clone(), u.hwnd)
+    });
+    unsafe {
+        if let Some(w) = web.and_then(|w| w.cast::<ICoreWebView2_19>().ok()) {
+            let _ = w.SetMemoryUsageTargetLevel(if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL });
+        }
+        if let Some(c) = ctl {
+            let _ = c.SetIsVisible(!(on && IsIconic(h).as_bool()));
+        }
     }
 }
 
@@ -247,7 +340,13 @@ pub fn open() {
         UI.with(|u| u.borrow_mut().hwnd = hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
         crate::sys::show_window(hwnd, SW_SHOW);
+        create_view(hwnd);
+    }
+}
 
+/// Starts the browser engine inside the window and loads the page.
+fn create_view(hwnd: HWND) {
+    unsafe {
         let data = std::env::var("LOCALAPPDATA").map(|d| format!(r"{d}\CrosshairGreenDragon\WebView2")).unwrap_or_default();
         let folder = wide(&data);
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
@@ -374,6 +473,8 @@ pub fn post(json: String) {
 
 /// Destroys the window and the browser engine. Only the native overlay stays alive.
 pub fn close() {
+    UNUSED_FOR.with(|u| u.set(0));
+    UNLOADED.with(|p| *p.borrow_mut() = None);
     let (hwnd, ctl) = UI.with(|u| {
         let mut u = u.borrow_mut();
         u.webview = None;

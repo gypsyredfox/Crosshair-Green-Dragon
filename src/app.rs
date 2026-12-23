@@ -62,6 +62,8 @@ struct App {
     saved_toggled: bool,
     saved_hold: bool,
     game_fg: bool,
+    /// Window of the game in front, when it fills the recorded (primary) screen.
+    game_hwnd: Option<isize>,
     fg_exe: String,
     auto_from: Option<String>,
     displays: Vec<Display>,
@@ -684,6 +686,7 @@ impl App {
     fn check_foreground(&mut self) {
         let fg = platform::foreground();
         let own = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        self.game_hwnd = None;
         if fg.exe.is_empty() || fg.exe.eq_ignore_ascii_case(&own) || fg.exe.to_ascii_lowercase().contains("msedgewebview2") {
             return;
         }
@@ -693,6 +696,7 @@ impl App {
         let is_game = listed || heuristic;
         let mut changed = is_game != self.game_fg;
         self.game_fg = is_game;
+        self.game_hwnd = (is_game && fg.on_primary).then_some(fg.hwnd);
         if is_game {
             self.away_since = None;
         } else if self.away_since.is_none() {
@@ -765,11 +769,18 @@ impl App {
         }
         if self.house_ticks % 6 == 0 {
             let exes = self.game_exes.clone();
+            let game = self.game_hwnd;
             std::thread::spawn(move || {
-                let a = clips::check_alive();
+                // One at a time: a change of capture takes longer than the interval between checks.
+                static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let a = clips::check_alive() | clips::heal(game);
                 let b = clips::auto_watch(&exes);
                 // Capture the user left on comes back by itself if it stopped (driver reset, display change).
                 let c = clips::keep_on() && clips::installed() && !clips::is_running() && !clips::is_paused() && clips::start_buffer()["ok"].as_bool().unwrap_or(false);
+                BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
                 if a || b || c {
                     sys::emit(json!({"ev":"clipsChanged","state":clips::state()}));
                 }
@@ -925,6 +936,9 @@ impl App {
                 self.displays = platform::displays();
                 self.post(json!({"ev":"init","config":self.cfg,"displays":self.displays,"version":crate::update::version(),"defaults":Config::default().crosshairs}));
                 self.post_status();
+                if let Some(p) = webui::page_to_restore() {
+                    self.post(json!({"ev":"goto","page":p}));
+                }
                 if let Some(u) = crate::update::pending() {
                     self.post(u);
                 }
@@ -1542,6 +1556,7 @@ pub fn on_ui_message(text: &str) {
         }
         Some("exit") => exit_app(),
         Some("minimize") | Some("winClose") => on_window_close(),
+        Some("rest") => webui::unload(msg["page"].as_str().unwrap_or("library")),
         Some("winDrag") => webui::begin_drag(),
         Some("winMin") => webui::minimize(),
         Some("winMax") => webui::toggle_maximize(),
@@ -1571,8 +1586,12 @@ unsafe extern "system" fn control_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_HOUSE => {
                     with(|a| a.housekeeping());
+                    webui::rest_when_unused();
                     // A pending update brings the window up, but never over a game or during a recording.
-                    if !webui::is_open() && crate::update::pending().is_some() && !clips::is_recording() && with(|a| a.away_from_games()).unwrap_or(false) {
+                    // A window already open behind others comes to the front once, so whoever has the program running sees it.
+                    thread_local!(static SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+                    if (!webui::is_open() || !SHOWN.with(|s| s.get())) && crate::update::pending().is_some() && !clips::is_recording() && with(|a| a.away_from_games()).unwrap_or(false) {
+                        SHOWN.with(|s| s.set(true));
                         webui::open();
                     }
                 }
@@ -1711,6 +1730,7 @@ pub fn run() {
             saved_toggled: false,
             saved_hold: false,
             game_fg: false,
+            game_hwnd: None,
             fg_exe: String::new(),
             auto_from: None,
             displays: platform::displays(),

@@ -242,6 +242,8 @@ enum Path_ {
     Wgc,
     Gpu,
     Cpu,
+    /// Windows.Graphics.Capture of the game window alone. Only used by `heal`, while that game fills the screen.
+    Win,
 }
 
 /// Encoders that take Direct3D 11 frames straight from the capture.
@@ -340,7 +342,7 @@ fn video_filter(c: &Value, path: Path_) -> String {
     let tags = "setparams=range=tv:colorspace=bt470bg:color_primaries=bt709:color_trc=iec61966-2-1";
     let dda = format!("ddagrab=output_idx=0:framerate={fps}:draw_mouse=1");
     match path {
-        Path_::Wgc => {
+        Path_::Wgc | Path_::Win => {
             let s = screen();
             // Captured at the monitor's own rate (never below the clip's fps); "-r" then picks the freshest frame for
             // each output slot, so no slot repeats an image the game had already replaced.
@@ -352,8 +354,11 @@ fn video_filter(c: &Value, path: Path_) -> String {
                 }
                 None => String::new(),
             };
-            format!("gfxcapture=hmonitor={}:max_framerate={rate}:capture_cursor=1{size},{tags}[v]", primary_monitor())
+            let source = if path == Path_::Win { format!("hwnd={}", GAME_HWND.load(Ordering::SeqCst)) } else { format!("hmonitor={}", primary_monitor()) };
+            format!("gfxcapture={source}:max_framerate={rate}:capture_cursor=1{size},{tags}[v]")
         }
+        // While healing, repeated frames are left for FFmpeg to add, so the new ones can be counted.
+        Path_::Gpu if forced() == Some(Path_::Gpu) => format!("{dda}:dup_frames=0,{tags}[v]"),
         Path_::Gpu => format!("{dda},{tags}[v]"),
         Path_::Cpu => match wanted_height(c) {
             Some(h) => format!("{dda},hwdownload,format=bgra,scale=-2:{h}:flags=bicubic,format=nv12[v]"),
@@ -559,10 +564,13 @@ fn audio_pipe() -> Option<(String, isize)> {
     }
 }
 
+/// (when, frames written, frames that were repeats) as FFmpeg reports them once a second.
+type Progress = Arc<Mutex<std::collections::VecDeque<(Instant, u64, u64)>>>;
+
 struct Capture {
     child: Child,
     audio: Option<Audio>,
-
+    progress: Progress,
     err: Arc<Mutex<String>>,
 }
 
@@ -602,11 +610,47 @@ impl Capture {
             }
         }
     }
+    fn new_images(&self) -> Option<f64> {
+        self.progress.lock().ok().and_then(|p| new_images_per_second(&p))
+    }
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
     fn error(&self) -> String {
         self.err.lock().map(|e| e.trim().chars().rev().take(300).collect::<String>().chars().rev().collect()).unwrap_or_default()
+    }
+}
+
+/// Images per second that really came from the screen over the last seconds; the file always has its full frame rate,
+/// with repeats filling what is missing, so only this number shows a stuttering clip. None without enough samples.
+fn new_images_per_second(p: &std::collections::VecDeque<(Instant, u64, u64)>) -> Option<f64> {
+    let (last, first) = (p.back()?, p.front()?);
+    let secs = last.0.duration_since(first.0).as_secs_f64();
+    if secs < 3.5 {
+        return None;
+    }
+    Some(last.1.saturating_sub(first.1).saturating_sub(last.2.saturating_sub(first.2)) as f64 / secs)
+}
+
+/// Reads FFmpeg's "-progress" lines, keeping about five seconds of them.
+fn follow_progress(out: std::process::ChildStdout, progress: Progress) {
+    use std::io::BufRead;
+    let (mut frame, mut dup) = (0u64, 0u64);
+    for line in std::io::BufReader::with_capacity(512, out).lines() {
+        let Ok(line) = line else { break };
+        match line.split_once('=') {
+            Some(("frame", v)) => frame = v.trim().parse().unwrap_or(frame),
+            Some(("dup_frames", v)) => dup = v.trim().parse().unwrap_or(dup),
+            Some(("progress", _)) => {
+                if let Ok(mut p) = progress.lock() {
+                    p.push_back((Instant::now(), frame, dup));
+                    while p.len() > 6 {
+                        p.pop_front();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -688,7 +732,7 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
     let audio = if c["audio"] == "all" { start_audio().and_then(|a| audio_pipe().map(|p| (a, p))) } else { None };
     let mic = c["mic"].as_str().filter(|m| use_mic && !m.is_empty()).map(str::to_string);
     // One filter thread: the graph only tags frames that stay on the GPU, so more threads are just idle wake-ups.
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1"].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-nostats", "-progress", "pipe:1", "-stats_period", "1", "-filter_complex_threads", "1"].iter().map(|s| s.to_string()).collect();
     if let Some(((rate, ch, _, _), (name, _))) = &audio {
         args.extend(queue.iter().map(|s| s.to_string()));
         args.extend(["-f", "f32le", "-ar", &rate.to_string(), "-ac", &ch.to_string(), "-i", name].iter().map(|s| s.to_string()));
@@ -714,13 +758,18 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
     let mut child = Command::new(ffmpeg())
         .args(&args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(sys::NO_WINDOW)
         .spawn()
         .map_err(|e| e.to_string())?;
     sys::adopt(&child);
     boost(&child);
+    let progress = Progress::default();
+    if let Some(out) = child.stdout.take() {
+        let p = progress.clone();
+        let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || follow_progress(out, p));
+    }
     let err = Arc::new(Mutex::new(String::new()));
     if let Some(mut se) = child.stderr.take() {
         let err2 = err.clone();
@@ -745,7 +794,7 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
         a.pipe = name;
         a
     });
-    Ok(Capture { child, audio, err })
+    Ok(Capture { child, audio, progress, err })
 }
 
 // ---------- replay buffer and recording ----------
@@ -775,6 +824,10 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
             order.insert(0, p);
         }
     }
+    if let Some(p) = forced().filter(|_| gpu_capable(&enc)) {
+        order.retain(|x| *x != p);
+        order.insert(0, p);
+    }
     let wants_mic = !c["mic"].as_str().unwrap_or("").is_empty();
     let mics: &[bool] = if wants_mic { &[true, false] } else { &[false] };
     let mut last = String::new();
@@ -783,8 +836,11 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
             let mut cap = spawn_capture(out, mic, path)?;
             std::thread::sleep(Duration::from_millis(1500));
             if cap.alive() {
-                if let Ok(mut g) = GOOD_PATH.lock() {
-                    *g = Some((enc.clone(), path));
+                // A path chosen by `heal` is for this game only.
+                if forced().is_none() {
+                    if let Ok(mut g) = GOOD_PATH.lock() {
+                        *g = Some((enc.clone(), path));
+                    }
                 }
                 GPU_PRIORITY.store(gpu_priority(&cap.child), Ordering::SeqCst);
                 LAST_PATH.store(path as u8, Ordering::SeqCst);
@@ -807,7 +863,7 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
     Err(if last.is_empty() { "erro do FFmpeg".into() } else { last })
 }
 
-/// What the running recorder got: GPU class (5 realtime, 4 high, 2 normal, 0 unknown) and capture path (0 Wgc, 1 Gpu, 2 Cpu).
+/// What the running recorder got: GPU class (5 realtime, 4 high, 2 normal, 0 unknown) and capture path (0 Wgc, 1 Gpu, 2 Cpu, 3 Win).
 static GPU_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LAST_PATH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
 
@@ -822,6 +878,11 @@ impl Drop for StartGuard {
 }
 
 pub fn start_buffer() -> Value {
+    start_buffer_from(None)
+}
+
+/// `keep`: goes on after the pieces already recorded (since that moment), so a change of capture does not empty the clip.
+fn start_buffer_from(keep: Option<Instant>) -> Value {
     if STATE.lock().map(|s| s.buffer.is_some()).unwrap_or(false) {
         return json!({"ok":true});
     }
@@ -834,18 +895,23 @@ pub fn start_buffer() -> Value {
     }
     let c = config();
     let dir = seg_dir();
-    let _ = std::fs::remove_dir_all(&dir);
+    let next = if keep.is_some() {
+        segments().last().and_then(|s| s.0.file_stem()?.to_str()?.strip_prefix("seg")?.parse::<u64>().ok()).map_or(0, |n| n + 1)
+    } else {
+        let _ = std::fs::remove_dir_all(&dir);
+        0
+    };
     let _ = std::fs::create_dir_all(&dir);
     // Timestamps run on across segments (no reset), so the saved clip is one continuous stream.
     // The ring keeps SLACK more segments than a clip takes, so none is overwritten while a clip is being written.
     let wrap = segments_for(c["buffer"].as_u64().unwrap_or(30)) + SLACK;
-    let out: Vec<String> = ["-f", "segment", "-segment_time", "2", "-segment_wrap", &wrap.to_string(), "-segment_format", "mpegts"].iter().map(|s| s.to_string()).chain([dir.join("seg%03d.ts").display().to_string()]).collect();
+    let out: Vec<String> = ["-f", "segment", "-segment_time", "2", "-segment_wrap", &wrap.to_string(), "-segment_start_number", &next.to_string(), "-segment_format", "mpegts"].iter().map(|s| s.to_string()).chain([dir.join("seg%03d.ts").display().to_string()]).collect();
     let (cap, warning) = match start_capture(&out) {
         Ok(x) => x,
         Err(e) => return json!({"ok":false,"error":format!("A captura não iniciou: {e}")}),
     };
     if let Ok(mut s) = STATE.lock() {
-        s.buffer = Some((cap, Instant::now()));
+        s.buffer = Some((cap, keep.unwrap_or_else(Instant::now)));
     }
     json!({"ok":true,"warning":warning})
 }
@@ -1077,6 +1143,180 @@ pub fn can_pause() -> bool {
     config()["pauseOutsideGames"].as_bool().unwrap_or(false) && installed() && !STATE.lock().map(|s| s.rec.is_some()).unwrap_or(false)
 }
 
+// ---------- stuttering clips ----------
+// The game can run at 118 fps while the capture gets 3 to 10 new images a second (clips of 2026-12-20 and 21: good for
+// 40 s, then starved, with the same recorder running). It depends on what else is using the GPU, so there is no single
+// best capture path: the recorder is measured while a game is in front, and when it starves the other paths are tried
+// and the best one measured stays until the game leaves.
+
+/// The path `heal` chose, tried first by `start_capture`.
+static FORCED: Mutex<Option<Path_>> = Mutex::new(None);
+static GAME_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn forced() -> Option<Path_> {
+    FORCED.lock().ok().and_then(|f| *f)
+}
+fn force(p: Option<Path_>) {
+    if let Ok(mut f) = FORCED.lock() {
+        *f = p;
+    }
+}
+
+#[derive(Default)]
+struct Health {
+    /// Checks in a row with too few new images.
+    bad: u8,
+    /// Checks in a row without the game in front.
+    away: u8,
+    /// New images per second each path gave in this game.
+    scores: Vec<(Path_, f64)>,
+    /// All paths were tried: nothing changes before this moment.
+    rest_until: Option<Instant>,
+}
+static HEALTH: Mutex<Option<Health>> = Mutex::new(None);
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Nothing,
+    /// Restart the capture on this path (None: the usual order).
+    Switch(Option<Path_>),
+}
+
+/// The decision, apart from the machine so it can be tested. `images` is None when it cannot be measured yet.
+fn next_step(h: &mut Health, now: Instant, path: Path_, images: Option<f64>, fps: f64, game: bool, chosen: bool) -> Step {
+    if !game {
+        h.bad = 0;
+        h.away = h.away.saturating_add(1);
+        // Out of the game for good (a quick Alt+Tab changes nothing): back to the whole screen.
+        if h.away == 3 {
+            *h = Health { away: 3, ..Health::default() };
+            if chosen {
+                return Step::Switch(None);
+            }
+        }
+        return Step::Nothing;
+    }
+    h.away = 0;
+    let Some(images) = images else { return Step::Nothing };
+    // Below 25 of 60 (or 12 of 30) is visible stutter; a game locked at 30 fps stays above it.
+    if images >= fps * 0.42 {
+        h.bad = 0;
+        return Step::Nothing;
+    }
+    h.bad += 1;
+    // The first bad reading only reinforces the GPU priority; a loading screen passes by the second one.
+    if h.bad < 2 || h.rest_until.is_some_and(|t| now < t) {
+        return Step::Nothing;
+    }
+    h.bad = 0;
+    if h.rest_until.take().is_some() {
+        h.scores.clear();
+    }
+    h.scores.retain(|s| s.0 != path);
+    h.scores.push((path, images));
+    if let Some(p) = [Path_::Win, Path_::Gpu, Path_::Wgc].into_iter().find(|p| !h.scores.iter().any(|s| s.0 == *p)) {
+        return Step::Switch(Some(p));
+    }
+    h.rest_until = Some(now + Duration::from_secs(300));
+    let best = h.scores.iter().fold((path, images), |b, s| if s.1 > b.1 { *s } else { b }).0;
+    if best == path { Step::Nothing } else { Step::Switch(Some(best)) }
+}
+
+/// Windows may hand the recorder back to the normal GPU class, or the class may not have been accepted at the start
+/// (PC still booting): it is put back here, without waiting.
+fn keep_gpu_priority(process: isize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let want = if config()["gpuMode"] == "balanced" { 4 } else { 5 };
+    unsafe {
+        let Ok(gdi) = LoadLibraryW(windows::core::w!("gdi32.dll")) else { return };
+        let (Some(set), Some(get)) = (
+            GetProcAddress(gdi, windows::core::s!("D3DKMTSetProcessSchedulingPriorityClass")),
+            GetProcAddress(gdi, windows::core::s!("D3DKMTGetProcessSchedulingPriorityClass")),
+        ) else {
+            return;
+        };
+        let set: unsafe extern "system" fn(HANDLE, i32) -> i32 = std::mem::transmute(set);
+        let get: unsafe extern "system" fn(HANDLE, *mut i32) -> i32 = std::mem::transmute(get);
+        let h = HANDLE(process as *mut _);
+        let mut now = 0;
+        if get(h, &mut now) == 0 && now != want && GPU_PRIORITY.load(Ordering::SeqCst) != now {
+            note(&format!("prioridade na GPU estava em {now}; pedindo {want}"));
+        }
+        if now != want {
+            let _ = set(h, want) == 0 || (want == 5 && set(h, 4) == 0);
+            if get(h, &mut now) == 0 {
+                GPU_PRIORITY.store(now, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// A short local log, to know what happened when a clip comes out bad: %LOCALAPPDATA%\CrosshairGreenDragon\clipes-diagnostico.txt
+fn note(text: &str) {
+    let p = sys::local_dir().join("clipes-diagnostico.txt");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 100_000) {
+        let _ = std::fs::rename(&p, p.with_extension("antigo.txt"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{}  {text}", sys::timestamp());
+    }
+}
+
+/// Called every few seconds from the worker thread. `game`: window of the game that fills the recorded screen, if any.
+/// Returns true when the capture was restarted.
+pub fn heal(game: Option<isize>) -> bool {
+    let running = STATE.lock().ok().and_then(|s| {
+        use std::os::windows::io::AsRawHandle;
+        s.buffer.as_ref().map(|b| (b.1, b.0.new_images(), b.0.child.as_raw_handle() as isize))
+    });
+    let Some((since, images, process)) = running else {
+        // Off, or ended by itself (the game window closed): the next start uses the usual order.
+        force(None);
+        return false;
+    };
+    let path = match LAST_PATH.load(Ordering::SeqCst) {
+        0 => Path_::Wgc,
+        1 => Path_::Gpu,
+        3 => Path_::Win,
+        _ => return false,
+    };
+    keep_gpu_priority(process);
+    let c = config();
+    let fps = c["fps"].as_u64().unwrap_or(60) as f64;
+    let chosen = forced();
+    // Outside healing, Desktop Duplication repeats frames by itself and cannot be measured.
+    let images = images.filter(|_| path != Path_::Gpu || chosen == Some(Path_::Gpu));
+    // Test copy only: pretends the usual path is starving, to exercise the change of capture.
+    let images = if sys::background() && path == Path_::Wgc && std::env::var("CGD_FAKE_STARVED").is_ok() { Some(5.0) } else { images };
+    let step = {
+        let Ok(mut h) = HEALTH.lock() else { return false };
+        next_step(h.get_or_insert_with(Health::default), Instant::now(), path, images, fps, game.is_some(), chosen.is_some())
+    };
+    let Step::Switch(to) = step else { return false };
+    // A recording without limit is one file: it cannot change path halfway, and it shares the GPU with this buffer.
+    if is_recording() {
+        return false;
+    }
+    note(&format!("captura {path:?}: {:.0} imagens novas/s de {fps:.0}, prioridade {}; mudando para {to:?}", images.unwrap_or(0.0), GPU_PRIORITY.load(Ordering::SeqCst)));
+    if let Some(h) = game {
+        GAME_HWND.store(h, Ordering::SeqCst);
+    }
+    force(to);
+    let size = output_height(&c);
+    stop_buffer_keep_auto();
+    let started = start_buffer_from(Some(since))["ok"].as_bool().unwrap_or(false);
+    if started && output_height(&c) != size {
+        // Another picture size cannot be joined to the pieces recorded before.
+        let r = {
+            stop_buffer_keep_auto();
+            start_buffer()
+        };
+        return r["ok"].as_bool().unwrap_or(false);
+    }
+    started
+}
+
 /// Paused by "Pausar fora dos jogos" (the buffer comes back by itself; the user did not turn it off).
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -1123,7 +1363,7 @@ pub fn state() -> Value {
         .map(|s| (s.buffer.is_some(), s.buffer.as_ref().map(|b| b.1.elapsed().as_secs()), s.rec.is_some(), s.rec.as_ref().map(|r| r.1.elapsed().as_secs())))
         .unwrap_or((false, None, false, None));
     let enc = ENCODER.lock().ok().and_then(|g| g.clone());
-    let capture = ["wgc", "dda", "cpu"].get(LAST_PATH.load(Ordering::SeqCst) as usize).copied();
+    let capture = ["wgc", "dda", "cpu", "win"].get(LAST_PATH.load(Ordering::SeqCst) as usize).copied();
     let gpu = GPU_PRIORITY.load(Ordering::SeqCst);
     json!({"installed":installed(),"running":running,"since":since,"recording":recording,"recSince":rec_since,"config":config(),"encoder":enc,
         "capture":capture,"gpuPriority":gpu,"paused":is_paused()})
@@ -1219,6 +1459,43 @@ mod tests {
         assert_eq!(pick(&["ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip", "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip", "ffmpeg-n9.1-latest-winarm64-lgpl-shared-9.1.zip", "ffmpeg-n9.1-latest-linux64-lgpl-shared-9.1.tar.xz"]), None);
         assert!(pick_build(&format!("abc  {v91}\n<html>Not found</html>")).is_none());
         assert_eq!(pick_build(&list(&[v81, v91])).unwrap().1, format!("{:064x}", 2));
+    }
+
+    #[test]
+    fn new_images_ignore_repeats() {
+        let t = Instant::now();
+        let at = |s: u64, f, d| (t + Duration::from_secs(s), f, d);
+        assert_eq!(new_images_per_second(&[at(0, 0, 0), at(2, 120, 0)].into()), None, "too short");
+        assert_eq!(new_images_per_second(&[at(0, 600, 0), at(5, 900, 0)].into()), Some(60.0));
+        // The clip of 2026-12-20: 60 frames a second in the file, 9 of them new.
+        assert_eq!(new_images_per_second(&[at(0, 600, 100), at(5, 900, 355)].into()), Some(9.0));
+    }
+
+    #[test]
+    fn starved_capture_tries_every_path_and_keeps_the_best() {
+        let t = Instant::now();
+        let mut h = Health::default();
+        let go = |h: &mut Health, s: u64, p, img, game| next_step(h, t + Duration::from_secs(s), p, Some(img), 60.0, game, p != Path_::Wgc);
+        assert_eq!(go(&mut h, 0, Path_::Wgc, 58.0, true), Step::Nothing);
+        assert_eq!(go(&mut h, 6, Path_::Wgc, 30.0, true), Step::Nothing, "a 30 fps game is fine");
+        assert_eq!(go(&mut h, 12, Path_::Wgc, 9.0, true), Step::Nothing, "one bad reading is not enough");
+        assert_eq!(go(&mut h, 18, Path_::Wgc, 60.0, true), Step::Nothing);
+        assert_eq!(go(&mut h, 24, Path_::Wgc, 9.0, true), Step::Nothing);
+        assert_eq!(go(&mut h, 30, Path_::Wgc, 9.0, true), Step::Switch(Some(Path_::Win)));
+        go(&mut h, 36, Path_::Win, 20.0, true);
+        assert_eq!(go(&mut h, 42, Path_::Win, 20.0, true), Step::Switch(Some(Path_::Gpu)));
+        go(&mut h, 48, Path_::Gpu, 5.0, true);
+        assert_eq!(go(&mut h, 54, Path_::Gpu, 5.0, true), Step::Switch(Some(Path_::Win)), "all tried: back to the best");
+        for s in [60, 66, 72, 78] {
+            assert_eq!(go(&mut h, s, Path_::Win, 20.0, true), Step::Nothing, "no restart loop");
+        }
+        // Alt+Tab keeps it; leaving the game goes back to the whole screen, once.
+        assert_eq!(go(&mut h, 84, Path_::Win, 0.0, false), Step::Nothing);
+        assert_eq!(go(&mut h, 90, Path_::Win, 0.0, false), Step::Nothing);
+        assert_eq!(go(&mut h, 96, Path_::Win, 0.0, false), Step::Switch(None));
+        assert_eq!(go(&mut h, 102, Path_::Wgc, 0.0, false), Step::Nothing);
+        // A still desktop is never "starved".
+        assert!((0..20).all(|i| go(&mut h, 110 + i, Path_::Wgc, 0.0, false) == Step::Nothing));
     }
 
     #[test]

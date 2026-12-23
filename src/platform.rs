@@ -206,6 +206,9 @@ pub fn displays() -> Vec<Display> {
 pub struct Foreground {
     pub exe: String,
     pub covers_monitor: bool,
+    /// It fills the primary monitor, the one the clips record.
+    pub on_primary: bool,
+    pub hwnd: isize,
 }
 
 pub fn foreground() -> Foreground {
@@ -237,7 +240,7 @@ pub fn foreground() -> Foreground {
             let m = mi.rcMonitor;
             covers = rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom && class != "WorkerW" && class != "Progman";
         }
-        Foreground { exe, covers_monitor: covers }
+        Foreground { exe, covers_monitor: covers, on_primary: covers && mi.dwFlags & 1 != 0, hwnd: h.0 as isize }
     }
 }
 

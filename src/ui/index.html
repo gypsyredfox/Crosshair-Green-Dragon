@@ -3356,6 +3356,9 @@ const handlers={
  crosshairs(m){cfg.crosshairs=m.crosshairs;render()},
  error(m){toast(m.message)}
 };
+/* ---------- window left unused: the engine closes to free memory, unless something here would be lost ---------- */
+handlers.mayRest=()=>{const busy=page==="editor"||(E.c&&E.dirty)||capturing||document.querySelector(".modal,.upd")||Object.values(GDT_PENDING).some(q=>q&&q.length);if(!busy)send("rest",{page})};
+handlers.goto=m=>{if(m.page&&m.page!==page)go(m.page)};
 /* ---------- mandatory update: this screen only leaves by updating (closing the window ends the program) ---------- */
 let updBox=null,updNew="";
 const updEn=()=>cfg&&cfg.lang==="en",ut=(pt,en)=>updEn()?en:pt;
