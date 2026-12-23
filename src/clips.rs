@@ -437,8 +437,91 @@ fn default_output_id() -> Option<String> {
     }
 }
 
-/// Starts loopback capture on its own thread. Returns the format, and a sender for FFmpeg's input once it exists.
-fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
+/// The instant that is time zero for the picture, the PC sound and the microphone of one recording.
+#[derive(Clone, Copy)]
+struct Zero {
+    /// Windows' performance counter in 100 ns units: the clock WASAPI stamps sound with.
+    qpc: u64,
+    /// The same instant as seconds since 1970: the clock FFmpeg's filters can read.
+    unix: f64,
+}
+
+fn qpc_now() -> u64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut c, mut f) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    (c as i128 * 10_000_000 / f.max(1) as i128) as u64
+}
+
+impl Zero {
+    fn now() -> Zero {
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        Zero { qpc: qpc_now(), unix }
+    }
+    /// Which sample of a stream that began at zero belongs to this instant.
+    fn sample_at(&self, qpc: u64, rate: u32) -> i64 {
+        ((qpc as i128 - self.qpc as i128) * rate as i128 / 10_000_000) as i64
+    }
+    /// Puts the picture on this clock: FFmpeg would otherwise call its first image zero, however late it came.
+    fn picture(&self) -> String {
+        format!("setpts='0*if(eq(N,0),st(0,RTCTIME/1000000-{:.6}-PTS*TB),0)+PTS+ld(0)/TB'", self.unix)
+    }
+}
+
+/// Keeps a sound stream on the clock. Without it, each hiccup or a device clock slightly off added a delay that stayed.
+#[derive(Default)]
+struct Keeper {
+    drift: f64,
+}
+
+/// What to do with a block: silence before it, frames cut from its start, and one frame more (1) or less (-1) to follow the clock.
+#[derive(Debug, PartialEq, Default)]
+struct Place {
+    silence: u64,
+    skip: u64,
+    nudge: i8,
+}
+
+impl Keeper {
+    fn place(&mut self, written: u64, target: i64, frames: u64, rate: u32) -> Place {
+        let diff = target - written as i64;
+        let jump = rate as i64 / 25;
+        if diff.abs() > jump {
+            self.drift = 0.0;
+            return if diff > 0 { Place { silence: diff as u64, ..Place::default() } } else { Place { skip: (-diff as u64).min(frames), ..Place::default() } };
+        }
+        // Timestamps shake by a few ms: only the average counts, and one frame at a time is not heard.
+        self.drift += (diff as f64 - self.drift) / 50.0;
+        let limit = rate as f64 * 0.003;
+        let nudge = if self.drift > limit { 1 } else if self.drift < -limit { -1 } else { 0 };
+        Place { nudge, ..Place::default() }
+    }
+}
+
+/// Where a sound stream comes from.
+#[derive(Clone)]
+enum Source {
+    Pc,
+    /// A microphone, by the name the list shows.
+    Mic(String),
+}
+
+/// The microphone with this name (None: not plugged in, or not one Windows' audio service offers).
+unsafe fn mic_device(en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, name: &str) -> Option<windows::Win32::Media::Audio::IMMDevice> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::*;
+    const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    let all = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE).ok()?;
+    (0..all.GetCount().ok()?).filter_map(|i| all.Item(i).ok()).find(|d| {
+        d.OpenPropertyStore(windows::Win32::System::Com::STGM_READ).and_then(|p| p.GetValue(&FRIENDLY_NAME)).is_ok_and(|v| v.to_string() == name)
+    })
+}
+
+/// Starts sound capture on its own thread. Returns the format, and a sender for FFmpeg's input once it exists.
+fn start_audio(source: Source, zero: Zero) -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
     let (fmt_tx, fmt_rx) = std::sync::mpsc::channel::<Option<(u32, u32, String)>>();
     let (in_tx, in_rx) = std::sync::mpsc::channel::<isize>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -451,7 +534,10 @@ fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let setup = (|| -> windows::core::Result<(IAudioClient, IAudioCaptureClient, u32, u32, bool, u32, String)> {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let (dev, flags) = match &source {
+                Source::Pc => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, AUDCLNT_STREAMFLAGS_LOOPBACK),
+                Source::Mic(name) => (mic_device(&en, name).ok_or_else(windows::core::Error::empty)?, 0),
+            };
             let id = dev.GetId()?;
             let device = id.to_string().unwrap_or_default();
             CoTaskMemFree(Some(id.0 as *const _));
@@ -460,7 +546,7 @@ fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
             let f = &*fmt;
             let (tag, ch, rate, bits) = (f.wFormatTag, f.nChannels as u32, f.nSamplesPerSec, f.wBitsPerSample as u32);
             let is_float = tag == 3 || (tag == 0xFFFE && bits == 32);
-            ac.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 10_000_000, 0, fmt, None)?;
+            ac.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, fmt, None)?;
             let cc: IAudioCaptureClient = ac.GetService()?;
             CoTaskMemFree(Some(fmt as *const _));
             Ok((ac, cc, rate, ch, is_float, bits, device))
@@ -481,7 +567,7 @@ fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
             return;
         }
         let frame_bytes = (ch * 4) as usize;
-        let clock = Instant::now();
+        let mut keeper = Keeper::default();
         let mut written: u64 = 0;
         let mut buf: Vec<u8> = vec![];
         'run: while !stop2.load(Ordering::Relaxed) {
@@ -501,7 +587,8 @@ fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
-                if cc.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
+                let mut stamp = 0u64;
+                if cc.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp)).is_err() {
                     lost2.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -524,13 +611,31 @@ fn start_audio() -> Option<(u32, u32, std::sync::mpsc::Sender<isize>, Audio)> {
                     }
                 }
                 let _ = cc.ReleaseBuffer(frames);
-                if out.write_all(&buf).is_err() {
+                // When this block sounded. A driver may not say (flag 4) or say nonsense: then it is the time it arrived.
+                let now = qpc_now();
+                let length = frames as u64 * 10_000_000 / rate as u64;
+                let said = flags & 4 == 0 && stamp <= now + 1_000_000 && now.saturating_sub(stamp) < 30_000_000;
+                let place = keeper.place(written, zero.sample_at(if said { stamp } else { now.saturating_sub(length) }, rate), frames as u64, rate);
+                let mut left = place.silence;
+                while left > 0 {
+                    let n = left.min(rate as u64);
+                    if out.write_all(&vec![0u8; n as usize * frame_bytes]).is_err() {
+                        break 'run;
+                    }
+                    left -= n;
+                }
+                let from = place.skip as usize * frame_bytes;
+                let to = if place.nudge < 0 && need > frame_bytes { need - frame_bytes } else { need };
+                if out.write_all(&buf[from..to.max(from)]).is_err() {
                     break 'run;
                 }
-                written += frames as u64;
+                if place.nudge > 0 && need >= frame_bytes && out.write_all(&buf[need - frame_bytes..]).is_err() {
+                    break 'run;
+                }
+                written = (written + place.silence + frames as u64 - place.skip).saturating_add_signed(place.nudge as i64);
             }
-            // Nothing playing: fill with silence up to the clock so audio stays in sync with the video.
-            let due = (clock.elapsed().as_secs_f64() * rate as f64) as u64;
+            // Nothing playing: silence, but never up to this very moment, because sound still on its way belongs there.
+            let due = (zero.sample_at(qpc_now(), rate) - rate as i64 * 15 / 100).max(0) as u64;
             if due > written + (rate as u64 * 3 / 100) {
                 let gap = (due - written).min(rate as u64) as usize;
                 let silence = vec![0u8; gap * frame_bytes];
@@ -570,6 +675,7 @@ type Progress = Arc<Mutex<std::collections::VecDeque<(Instant, u64, u64)>>>;
 struct Capture {
     child: Child,
     audio: Option<Audio>,
+    mic: Option<Audio>,
     progress: Progress,
     err: Arc<Mutex<String>>,
 }
@@ -602,7 +708,7 @@ impl Capture {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
-        if let Some(a) = self.audio.take() {
+        for a in [self.audio.take(), self.mic.take()].into_iter().flatten() {
             a.stop.store(true, Ordering::Relaxed);
             // If FFmpeg died before opening the sound pipe, the sound thread is still waiting for it: connect once to release it.
             if !a.pipe.is_empty() {
@@ -729,24 +835,30 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
     let enc = encoder();
     let queue = input_queue_args();
     // PC sound: captured here and handed to FFmpeg through a named pipe (without the pipe, the clip is made without it).
-    let audio = if c["audio"] == "all" { start_audio().and_then(|a| audio_pipe().map(|p| (a, p))) } else { None };
+    let zero = Zero::now();
+    let open = |s: Source| start_audio(s, zero).and_then(|a| audio_pipe().map(|p| (a, p)));
+    let audio = if c["audio"] == "all" { open(Source::Pc) } else { None };
     let mic = c["mic"].as_str().filter(|m| use_mic && !m.is_empty()).map(str::to_string);
+    // The microphone goes the same way as the PC sound. Only one that Windows' audio service does not offer is opened by
+    // FFmpeg itself, which starts it late and counts its time apart.
+    let own_mic = mic.clone().and_then(|m| open(Source::Mic(m)));
     // One filter thread: the graph only tags frames that stay on the GPU, so more threads are just idle wake-ups.
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-nostats", "-progress", "pipe:1", "-stats_period", "1", "-filter_complex_threads", "1"].iter().map(|s| s.to_string()).collect();
-    if let Some(((rate, ch, _, _), (name, _))) = &audio {
+    for ((rate, ch, _, _), (name, _)) in [&audio, &own_mic].into_iter().flatten() {
         args.extend(queue.iter().map(|s| s.to_string()));
         args.extend(["-f", "f32le", "-ar", &rate.to_string(), "-ac", &ch.to_string(), "-i", name].iter().map(|s| s.to_string()));
     }
-    if let Some(m) = &mic {
+    if let Some(m) = mic.as_ref().filter(|_| own_mic.is_none()) {
         args.extend(queue.iter().map(|s| s.to_string()));
         args.extend(["-f", "dshow", "-audio_buffer_size", "50", "-i"].iter().map(|s| s.to_string()));
         args.push(format!("audio={m}"));
     }
     // PC sound and microphone are mixed into one track; either one alone is used as it is.
+    let picture = video_filter(&c, path).replace("[v]", &format!(",{}[v]", zero.picture()));
     let (filter, amap) = match (audio.is_some(), mic.is_some()) {
-        (true, true) => (format!("{};[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]", video_filter(&c, path)), Some("[a]".to_string())),
-        (true, false) | (false, true) => (video_filter(&c, path), Some("0:a".to_string())),
-        (false, false) => (video_filter(&c, path), None),
+        (true, true) => (format!("{};[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]", picture), Some("[a]".to_string())),
+        (true, false) | (false, true) => (picture, Some("0:a".to_string())),
+        (false, false) => (picture, None),
     };
     args.extend(["-filter_complex".to_string(), filter, "-map".into(), "[v]".into()]);
     if let Some(m) = amap {
@@ -789,12 +901,15 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
             }
         });
     }
-    let audio = audio.map(|((_, _, tx, mut a), (name, h))| {
-        let _ = tx.send(h);
-        a.pipe = name;
-        a
-    });
-    Ok(Capture { child, audio, progress, err })
+    let connect = |x: Option<((u32, u32, std::sync::mpsc::Sender<isize>, Audio), (String, isize))>| {
+        x.map(|((_, _, tx, mut a), (name, h))| {
+            let _ = tx.send(h);
+            a.pipe = name;
+            a
+        })
+    };
+    let (audio, mic) = (connect(audio), connect(own_mic));
+    Ok(Capture { child, audio, mic, progress, err })
 }
 
 // ---------- replay buffer and recording ----------
@@ -1379,7 +1494,8 @@ pub fn check_alive() -> bool {
     // PC sound: the recorded output device vanished, or Windows now plays through another one (headset plugged in or
     // out, default changed): the buffer restarts on the current default device so the clips have sound again.
     let recorded = STATE.lock().ok().and_then(|s| s.buffer.as_ref().and_then(|b| b.0.audio.as_ref().map(|a| (a.lost.load(Ordering::Relaxed), a.device.clone()))));
-    let sound_moved = recorded.is_some_and(|(lost, dev)| lost || default_output_id().is_some_and(|now| now != dev));
+    let mic_gone = STATE.lock().is_ok_and(|s| s.buffer.as_ref().is_some_and(|b| b.0.mic.as_ref().is_some_and(|m| m.lost.load(Ordering::Relaxed))));
+    let sound_moved = mic_gone || recorded.is_some_and(|(lost, dev)| lost || default_output_id().is_some_and(|now| now != dev));
     if let Ok(mut s) = STATE.lock() {
         if let Some((cap, _)) = s.buffer.as_mut() {
             if stalled || sound_moved || !cap.alive() {
@@ -1437,6 +1553,50 @@ pub fn stop_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_stays_on_the_clock() {
+        let mut k = Keeper::default();
+        assert_eq!(k.place(48_000, 48_100, 480, 48_000), Place::default());
+        // A hole becomes silence; sound that is ahead of the clock is cut instead of delaying everything after it.
+        assert_eq!(k.place(48_000, 60_000, 480, 48_000), Place { silence: 12_000, ..Place::default() });
+        assert_eq!(k.place(60_000, 48_000, 480, 48_000), Place { skip: 480, ..Place::default() });
+        // A device clock 0.03% fast, for three hours: never more than a few ms away.
+        for ppm in [300i64, -300] {
+            let (mut k, mut written, mut worst) = (Keeper::default(), 0u64, 0i64);
+            for block in 0..1_080_000i64 {
+                let target = block * 480 - block * 480 * ppm / 1_000_000;
+                worst = worst.max((target - written as i64).abs());
+                let p = k.place(written, target, 480, 48_000);
+                assert_eq!((p.silence, p.skip), (0, 0));
+                written = (written + 480).saturating_add_signed(p.nudge as i64);
+            }
+            assert!(worst < 48 * 8, "{worst}");
+        }
+    }
+
+    /// Real recorder over the test window (testes/sync.py runs it): not part of the normal test run.
+    #[test]
+    #[ignore]
+    fn sync_probe() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        GAME_HWND.store(env("CGD_SYNC_HWND").parse().unwrap(), Ordering::SeqCst);
+        let mic = env("CGD_SYNC_MIC") == "1";
+        let path = match env("CGD_SYNC_PATH").as_str() {
+            "wgc" => Path_::Wgc,
+            "gpu" => Path_::Gpu,
+            _ => Path_::Win,
+        };
+        let out: Vec<String> = if env("CGD_SYNC_SEG") == "1" {
+            ["-f", "segment", "-segment_time", "2", "-segment_format", "mpegts", &format!("{}.%03d.ts", env("CGD_SYNC_OUT"))].map(String::from).to_vec()
+        } else {
+            ["-f", "mpegts", &env("CGD_SYNC_OUT")].map(String::from).to_vec()
+        };
+        let cap = spawn_capture(&out, mic, path).unwrap();
+        std::thread::sleep(Duration::from_secs(env("CGD_SYNC_SECS").parse().unwrap()));
+        println!("err: {}", cap.error());
+        cap.stop_gracefully();
+    }
 
     #[test]
     fn ffmpeg_build_follows_the_published_list() {
