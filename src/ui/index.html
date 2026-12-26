@@ -3344,7 +3344,7 @@ function stopToolTimer(){}
 /* ---------- native events ---------- */
 /* Tells the program the first page is drawn: only then the window shows up. */
 let paintedSent=false;
-function painted(){if(paintedSent)return;paintedSent=true;let done=false;const go=()=>{if(!done){done=true;send("painted")}};requestAnimationFrame(()=>requestAnimationFrame(go));setTimeout(go,300)}
+function painted(){if(paintedSent)return;paintedSent=true;let done=false;const go=()=>{if(!done){done=true;send("painted")}};requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(go,180)));setTimeout(go,900)}/* the card still takes up to 0.2 s to put the drawing in the window */
 const handlers={
  init(m){cfg=m.config;displays=m.displays;version=m.version;render();painted()},
  status(m){status=m;const p=cfg&&active();if(p){p.x=m.x;p.y=m.y;p.size=m.size;const chg=p.crosshairId!==m.crosshairId;p.crosshairId=m.crosshairId;if(chg)shell()}if(cfg)updateVis()},

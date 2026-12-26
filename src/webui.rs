@@ -15,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PAGE: &[u8] = include_bytes!("ui/index.html");
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
-const HOME: &str = "https://crosshairgreendragon.local/index.html";
+// Not ".local": Windows looks such names up on the network first, and every opening waited two seconds for it.
+const HOME: &str = "https://crosshairgreendragon.example/index.html";
 /// Page background, shown in the resize border and before the page paints.
 const BACKGROUND: (u8, u8, u8) = (0x09, 0x0D, 0x0B);
 const BORDER_DIP: i32 = 5;
@@ -467,7 +468,7 @@ fn setup(env: ICoreWebView2Environment, ctl: ICoreWebView2Controller) {
             }
         }
 
-        let _ = web.AddWebResourceRequestedFilter(&HSTRING::from("https://crosshairgreendragon.local/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        let _ = web.AddWebResourceRequestedFilter(&HSTRING::from("https://crosshairgreendragon.example/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
         let mut token = 0i64;
         let _ = web.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {

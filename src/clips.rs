@@ -204,12 +204,33 @@ pub fn install() -> Value {
 // ---------- encoder ----------
 static ENCODER: Mutex<Option<String>> = Mutex::new(None);
 
+fn nvidia_encodes() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(mut c) = Command::new(exe).args(["--record", "probe", &(primary_monitor() as isize).to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(sys::NO_WINDOW).spawn() else { return false };
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(8) {
+        if let Ok(Some(s)) = c.try_wait() {
+            return s.success();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    false
+}
+
 fn encoder() -> String {
     if let Some(e) = ENCODER.lock().ok().and_then(|g| g.clone()) {
         return e;
     }
     let mut pick = "h264_mf".to_string();
-    for e in ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"] {
+    // NVIDIA first, asked directly: FFmpeg's test below has to wait for the card, and with a game at 100% it took 45 s,
+    // or failed and left the whole session with a worse encoder.
+    let nvidia = nvidia_encodes();
+    if nvidia {
+        pick = "h264_nvenc".into();
+    }
+    for e in ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"].into_iter().filter(|_| !nvidia) {
         let ok = Command::new(ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:d=0.2", "-c:v", e, "-f", "null", "-"])
             .stdin(Stdio::null())
@@ -296,7 +317,7 @@ fn scaled_size(s: Screen, h: u32) -> (u32, u32) {
 
 /// The order in which capture paths are tried.
 fn paths_to_try(enc: &str) -> Vec<Path_> {
-    if enc == "h264_nvenc" && NATIVE_FAILS.load(Ordering::SeqCst) < 3 {
+    if enc == "h264_nvenc" && native_ready() {
         vec![Path_::Native, Path_::Wgc, Path_::Gpu, Path_::Cpu]
     } else if gpu_capable(enc) {
         vec![Path_::Wgc, Path_::Gpu, Path_::Cpu]
@@ -305,8 +326,22 @@ fn paths_to_try(enc: &str) -> Vec<Path_> {
     }
 }
 
-/// Times our own recorder did not start, or ended soon after: at three, this session goes on with FFmpeg's.
-static NATIVE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Times our own recorder did not start, or ended soon after, and when the last one was. At three FFmpeg's takes over,
+/// but not for good: only ours stays smooth with the card at 100%, so it gets one more chance after a while.
+static NATIVE_FAILS: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+const NATIVE_REST: Duration = Duration::from_secs(120);
+
+fn native_failed() {
+    if let Ok(mut f) = NATIVE_FAILS.lock() {
+        *f = (f.0 + 1, Some(Instant::now()));
+    }
+}
+fn native_ready() -> bool {
+    NATIVE_FAILS.lock().is_ok_and(|f| may_try_native(f.0, f.1.map(|t| t.elapsed())))
+}
+fn may_try_native(fails: u32, since_last: Option<Duration>) -> bool {
+    fails < 3 || since_last.is_none_or(|t| t >= NATIVE_REST)
+}
 
 /// The path that worked last time, so later starts do not retry the ones that failed on this PC.
 static GOOD_PATH: Mutex<Option<(String, Path_)>> = Mutex::new(None);
@@ -689,6 +724,7 @@ struct Capture {
     mic: Option<Audio>,
     progress: Progress,
     err: Arc<Mutex<String>>,
+    began: Instant,
 }
 
 impl Capture {
@@ -966,7 +1002,7 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
         })
     };
     let (audio, mic) = (connect(audio), connect(own_mic));
-    Ok(Capture { child, recorder, picture_pipe: pipe_name, audio, mic, progress, err })
+    Ok(Capture { child, recorder, picture_pipe: pipe_name, audio, mic, progress, err, began: Instant::now() })
 }
 
 /// Starts "--record" and passes its video on to FFmpeg's pipe.
@@ -980,6 +1016,9 @@ fn start_recorder(c: &Value, zero: Zero, pipe: isize, progress: Progress) -> Res
     let bitrate = enc_args("h264_nvenc", c, Path_::Native).iter().skip_while(|a| *a != "-b:v").nth(1).and_then(|b| b.trim_end_matches('M').parse::<u32>().ok()).unwrap_or(12) * 1_000_000;
     let job = crate::recorder::Job { monitor: primary_monitor() as isize, fps, w, h, bitrate, zero: zero.qpc, may_realtime: c["gpuMode"] != "balanced" };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // The test binary is not the recorder: testes/sync.py says where one is.
+    #[cfg(test)]
+    let exe = std::env::var_os("CGD_SYNC_REC").map(PathBuf::from).unwrap_or(exe);
     let mut child = Command::new(exe).args(job.args()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(sys::NO_WINDOW).spawn().map_err(|e| e.to_string())?;
     sys::adopt(&child);
     boost(&child);
@@ -1072,7 +1111,7 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
                 Ok(c) => c,
                 Err(e) if path == Path_::Native => {
                     last = e;
-                    NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                    native_failed();
                     break;
                 }
                 Err(e) => return Err(e),
@@ -1112,7 +1151,7 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
             if path == Path_::Native {
                 // With a microphone, it may be the microphone: only the try without it counts.
                 if !mic {
-                    NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                    native_failed();
                 }
                 note(&format!("gravador próprio não iniciou: {last}"));
             }
@@ -1137,6 +1176,22 @@ impl Drop for StartGuard {
 
 pub fn start_buffer() -> Value {
     start_buffer_from(None)
+}
+
+/// The capture that ended by itself: when, since when it recorded, and the height of its video.
+static BROKE: Mutex<Option<(Instant, Instant, u32)>> = Mutex::new(None);
+
+/// Brings back a capture that ended by itself, going on after what it had recorded: a stumble of the video driver in the
+/// middle of a match must not empty the clip.
+pub fn resume_buffer() -> Value {
+    let broke = BROKE.lock().ok().and_then(|mut b| b.take());
+    match broke.filter(|b| b.0.elapsed() < Duration::from_secs(60) && b.2 == output_height(&config())) {
+        Some((_, since, _)) => {
+            note("captura religada, com o que já estava guardado");
+            start_buffer_from(Some(since))
+        }
+        None => start_buffer(),
+    }
 }
 
 /// `keep`: goes on after the pieces already recorded (since that moment), so a change of capture does not empty the clip.
@@ -1209,7 +1264,9 @@ const SLACK: u64 = 8;
 fn segments() -> Vec<(PathBuf, std::time::SystemTime)> {
     let mut segs: Vec<(PathBuf, std::time::SystemTime)> = std::fs::read_dir(seg_dir())
         .map(|r| r.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "ts") && e.file_name().to_string_lossy().starts_with("seg")).filter_map(|e| {
-            let m = e.metadata().ok()?;
+            // Asked of the file itself: the folder still says "empty" for the piece being written, and the clip lost its last
+            // instants, up to two seconds before the key was pressed.
+            let m = std::fs::metadata(e.path()).ok()?;
             if m.len() > 0 { Some((e.path(), m.modified().ok()?)) } else { None }
         }).collect())
         .unwrap_or_default();
@@ -1236,6 +1293,8 @@ pub fn save_clip() -> Value {
     }
     let _done = Done;
     let c = config();
+    // What was on screen when the key was pressed is still on its way to the disk.
+    std::thread::sleep(Duration::from_millis(400));
     let take = segments_for(c["buffer"].as_u64().unwrap_or(30)) as usize;
     let segs: Vec<_> = segments().into_iter().rev().take(take).collect::<Vec<_>>().into_iter().rev().collect();
     if segs.is_empty() {
@@ -1552,6 +1611,7 @@ pub fn heal(game: Option<isize>) -> bool {
         next_step(h.get_or_insert_with(Health::default), Instant::now(), path, images, fps, game.is_some(), chosen.is_some())
     };
     let Step::Switch(to) = step else { return false };
+    let to = if encoder() == "h264_nvenc" && native_ready() { None } else { to };
     // A recording without limit is one file: it cannot change path halfway, and it shares the GPU with this buffer.
     if is_recording() {
         return false;
@@ -1629,7 +1689,7 @@ pub fn state() -> Value {
 
 /// Rechecks the encoder and keeps the buffer alive; called from a worker thread every few seconds.
 pub fn check_alive() -> bool {
-    let mut changed = false;
+    let (mut changed, mut broken) = (false, None);
     // A recorder that is alive but has written nothing for a while is stuck (lost the screen after a display change,
     // a driver reset, a protected screen): it is stopped here, and the caller starts a fresh one.
     let stalled = STATE.lock().map(|s| s.buffer.as_ref().is_some_and(|b| b.1.elapsed() > Duration::from_secs(20))).unwrap_or(false)
@@ -1644,19 +1704,32 @@ pub fn check_alive() -> bool {
             if stalled || sound_moved || !cap.alive() {
                 if let Some((cap, since)) = s.buffer.take() {
                     // Ended by itself: a screen that changed size is normal; again and again right after starting is not.
-                    if cap.recorder.is_some() && !sound_moved && (stalled || since.elapsed() < Duration::from_secs(60)) {
-                        NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                    if cap.recorder.is_some() && !sound_moved && (stalled || cap.began.elapsed() < Duration::from_secs(60)) {
+                        native_failed();
+                    }
+                    // Another sound device may have another format, which cannot be joined to what is there.
+                    if !sound_moved {
+                        note(&format!("a captura parou sozinha: {}", cap.error()));
+                        if let Ok(mut b) = BROKE.lock() {
+                            *b = Some((Instant::now(), since, output_height(&config())));
+                        }
                     }
                     cap.stop();
                 }
                 changed = true;
             }
         }
-        if let Some((cap, _, _)) = s.rec.as_mut() {
-            if !cap.alive() {
-                s.rec = None;
-                changed = true;
-            }
+        if s.rec.as_mut().is_some_and(|r| !r.0.alive()) {
+            broken = s.rec.take();
+            changed = true;
+        }
+    }
+    // A recording that broke is closed properly and goes on in another file.
+    if let Some((cap, since, file)) = broken {
+        note(&format!("a gravação parou sozinha: {} {}", file, cap.error()));
+        cap.stop_gracefully();
+        if since.elapsed() > Duration::from_secs(10) {
+            toggle_record();
         }
     }
     changed
@@ -1732,6 +1805,7 @@ mod tests {
         let path = match env("CGD_SYNC_PATH").as_str() {
             "wgc" => Path_::Wgc,
             "gpu" => Path_::Gpu,
+            "native" => Path_::Native,
             _ => Path_::Win,
         };
         let out: Vec<String> = if env("CGD_SYNC_SEG") == "1" {
@@ -1766,6 +1840,13 @@ mod tests {
         assert_eq!(pick(&["ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip", "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip", "ffmpeg-n9.1-latest-winarm64-lgpl-shared-9.1.zip", "ffmpeg-n9.1-latest-linux64-lgpl-shared-9.1.tar.xz"]), None);
         assert!(pick_build(&format!("abc  {v91}\n<html>Not found</html>")).is_none());
         assert_eq!(pick_build(&list(&[v81, v91])).unwrap().1, format!("{:064x}", 2));
+    }
+
+    #[test]
+    fn our_recorder_comes_back_after_failing() {
+        assert!(may_try_native(2, Some(Duration::ZERO)));
+        assert!(!may_try_native(3, Some(Duration::from_secs(119))));
+        assert!(may_try_native(3, Some(NATIVE_REST)));
     }
 
     #[test]

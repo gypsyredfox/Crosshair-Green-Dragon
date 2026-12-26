@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-/// Images on their way to the encoder. With the capture's own three, this is less video memory than FFmpeg took.
+/// Images on their way to the encoder. With the capture's own four, this is less video memory than FFmpeg took.
 const RING: usize = 6;
-const CAPTURE_BUFFERS: i32 = 3;
+const CAPTURE_BUFFERS: i32 = 4;
 const NVIDIA: u32 = 0x10DE;
 
 /// GPU classes as Windows numbers them.
@@ -61,6 +61,9 @@ impl Job {
 
 /// Entry of the "--record" process. The exit code only says that it ended: the reason goes to standard error.
 pub fn host_main(args: &[String]) -> i32 {
+    if let [what, monitor] = args {
+        return if what == "probe" && monitor.parse().is_ok_and(|m| unsafe { probe(m) }.is_ok()) { 0 } else { 1 };
+    }
     let Some(job) = Job::read(args) else { return 2 };
     match unsafe { record(&job) } {
         Ok(()) => 0,
@@ -69,13 +72,6 @@ pub fn host_main(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-fn hardware_scheduling() -> bool {
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
-    let (mut v, mut n) = (0u32, 4u32);
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"), w!("HwSchMode"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)) };
-    r.is_ok() && v == 2
 }
 
 /// This process's turn on the card. Returns the class Windows reports afterwards.
@@ -100,6 +96,12 @@ unsafe fn set_class(class: i32) -> i32 {
     }
 }
 
+/// The class asked for, or high when Windows refuses it.
+unsafe fn take_class(want: i32) -> i32 {
+    let got = set_class(want);
+    if got == want || want == HIGH { got } else { set_class(HIGH) }
+}
+
 /// The NVIDIA card that drives this monitor.
 unsafe fn adapter_of(monitor: HMONITOR) -> Result<IDXGIAdapter1, String> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("dxgi {e}"))?;
@@ -115,6 +117,14 @@ unsafe fn adapter_of(monitor: HMONITOR) -> Result<IDXGIAdapter1, String> {
         }
     }
     Err("monitor sem placa".into())
+}
+
+/// Whether this card encodes for us. Draws nothing, so the answer comes at once even with a game holding the card.
+unsafe fn probe(monitor: isize) -> Result<(), String> {
+    let mut dev = None;
+    D3D11CreateDevice(&adapter_of(HMONITOR(monitor as *mut _))?, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).map_err(|e| e.to_string())?;
+    let job = Job { monitor, fps: 60, w: 1280, h: 720, bitrate: 8_000_000, zero: 0, may_realtime: false };
+    Encoder::new(&dev.ok_or("placa")?, &job, &[]).map(|_| ())
 }
 
 unsafe fn texture(dev: &ID3D11Device, w: u32, h: u32) -> WinResult<ID3D11Texture2D> {
@@ -411,49 +421,20 @@ impl Clock {
     }
 }
 
-/// Picks the GPU class by what it gives. High first when Windows schedules on the card itself: there NVIDIA's driver is
-/// known to stall encoders in realtime, above all with the video memory nearly full (OBS and Sunshine avoid it too).
-struct Turn {
-    class: i32,
-    other: Option<i32>,
-    bad: u32,
-    /// Class tried before and what it gave, while the other one is on trial.
-    trial: Option<(i32, u32, u32)>,
-    rest: u32,
-}
-
-impl Turn {
-    fn new(class: i32, other: Option<i32>) -> Turn {
-        Turn { class, other, bad: 0, trial: None, rest: 0 }
+/// `now` goes in the clip at this instant, `held` waits for the next; each with the time it was shown (100 ns). Returns
+/// the one left over: the oldest, unless the two newest are much closer together. Then it is the middle one, because
+/// something else moved on the screen (the pointer) right after the game's image, and the older one is still unseen.
+fn next_pair<T>(now: &mut Option<(i64, T)>, held: &mut Option<(i64, T)>, new: (i64, T)) -> Option<(i64, T)> {
+    let Some(first) = now.as_ref().map(|n| n.0) else {
+        *now = Some(new);
+        return None;
+    };
+    let last = new.0;
+    let middle = held.replace(new)?;
+    if last - middle.0 + 20_000 < middle.0 - first {
+        return Some(middle);
     }
-    /// Once a second, with the new images of that second. Some(class) asks for a change.
-    fn next(&mut self, new: u32, fps: u32) -> Option<i32> {
-        self.rest = self.rest.saturating_sub(1);
-        if let Some((before, gave, secs)) = self.trial {
-            if secs < 6 {
-                self.bad += new;
-                self.trial = Some((before, gave, secs + 1));
-                return None;
-            }
-            let (now, _) = (self.bad / 6, self.trial.take());
-            self.bad = 0;
-            self.rest = 300;
-            if now > gave {
-                return None;
-            }
-            self.other = Some(self.class);
-            self.class = before;
-            return Some(before);
-        }
-        // Still pictures also give few new images; one trial every five minutes costs nothing.
-        self.bad = if new * 100 < fps * 42 { self.bad + 1 } else { 0 };
-        let other = self.other.filter(|_| self.bad >= 6 && self.rest == 0)?;
-        self.trial = Some((self.class, new, 0));
-        self.bad = 0;
-        self.other = Some(self.class);
-        self.class = other;
-        Some(other)
-    }
+    now.replace(middle)
 }
 
 unsafe fn record(job: &Job) -> Result<(), String> {
@@ -465,9 +446,10 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     // The class has to be there before the card is opened.
-    let first = if job.may_realtime && !hardware_scheduling() { REALTIME } else { HIGH };
-    let mut class = set_class(first);
-    let mut turn = Turn::new(first, job.may_realtime.then_some(if first == REALTIME { HIGH } else { REALTIME }));
+    // Measured with a game holding the card at 99% (2026-12-26): high got 0 to 4 new images a second, realtime 60. So
+    // realtime from the first image, and never given up because of few new images: a still screen gives few as well.
+    let class_wanted = if job.may_realtime { REALTIME } else { HIGH };
+    let mut class = take_class(class_wanted);
 
     let monitor = HMONITOR(job.monitor as *mut _);
     let adapter = adapter_of(monitor)?;
@@ -479,6 +461,10 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     }
     let dxgi: IDXGIDevice = dev.cast().map_err(e("dxgi"))?;
     let _ = dxgi.SetGPUThreadPriority(7);
+    // Some drivers only take it once the card is open.
+    if class != class_wanted {
+        class = take_class(class_wanted);
+    }
 
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(e("captura"))?;
     let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor).map_err(e("monitor"))?;
@@ -494,9 +480,9 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, size).map_err(e("captura"))?;
     let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item).map_err(e("captura"))?;
     let _ = session.SetIsBorderRequired(false);
-    // Twice as many images as the clip takes, not all 165 of the monitor: enough for a fresh one each time, and each one
-    // costs the card a copy.
-    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / (job.fps as i64 * 2)).max(10_000) });
+    // Close to every image of a 165 Hz monitor. Asking for only 120 a second lost 4 to 9% of the game's images: its pace
+    // and the monitor's do not match, and now and then two in a row fell outside the limit (measured 2026-12-26).
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / (job.fps as i64 * 4)).max(10_000) });
     session.StartCapture().map_err(e("captura"))?;
 
     // Writing has a thread of its own: a slow disk does not hold the capture. 20 s behind means nobody is reading.
@@ -516,24 +502,48 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     tx.send(ivf_header(job.w, job.h, job.fps)).map_err(|_| "saída")?;
 
     let clock = Clock::new();
-    let at = |slot: i64| job.zero + (slot as u64 * 10_000_000) / job.fps as u64;
-    let slot_now = || (crate::clips::qpc_now().saturating_sub(job.zero) as i128 * job.fps as i128 / 10_000_000) as i64;
+    // An image reaches this point some 20 ms after it was shown (measured against the sound): each instant is looked at
+    // that much later, and keeps its own time.
+    let zero = job.zero + 200_000;
+    let at = |slot: i64| zero + (slot as u64 * 10_000_000) / job.fps as u64;
+    let slot_now = || (crate::clips::qpc_now().saturating_sub(zero) as i128 * job.fps as i128 / 10_000_000) as i64;
     let mut free: Vec<usize> = (0..RING).collect();
     let mut last: Option<usize> = None;
+    let mut held: Option<(i64, Direct3D11CaptureFrame)> = None;
     let mut slot = slot_now() + 1;
     let mut key_at = 0i64;
     let mut sent_at = 0i64;
     let (mut slots, mut fresh, mut second) = (0u32, 0u32, Instant::now());
     let began = Instant::now();
+    // NVIDIA's driver is known to hang an encoder for good now and then (realtime class, video memory full), inside a call
+    // that never returns. The program starts another one as soon as this one leaves.
+    let beat = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let heard = beat.clone();
+    std::thread::spawn(move || {
+        let mut before = u32::MAX;
+        loop {
+            std::thread::sleep(Duration::from_secs(4));
+            let now = heard.load(std::sync::atomic::Ordering::Relaxed);
+            if now == before {
+                eprintln!("n o codificador travou; saindo para recomeçar");
+                std::process::exit(3);
+            }
+            before = now;
+        }
+    });
     loop {
+        beat.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         clock.until(at(slot));
-        // The newest image; older ones go straight back to Windows.
-        let mut image: Option<Direct3D11CaptureFrame> = None;
+        // The newest image waits for the next instant when there is another one before it. A game near the clip's own pace
+        // delivers two in one instant and none in the next: without this, one was thrown away and the other shown twice.
+        let mut image = held.take();
         while let Ok(f) = pool.TryGetNextFrame() {
-            if let Some(old) = image.replace(f) {
+            let shown = f.SystemRelativeTime().map_or(0, |t| t.Duration);
+            if let Some((_, old)) = next_pair(&mut image, &mut held, (shown, f)) {
                 let _ = old.Close();
             }
         }
+        let image = image.map(|i| i.1);
         while let Some((place, made)) = enc.collect(false)? {
             free.push(place);
             if let Some((time, video)) = made {
@@ -594,10 +604,8 @@ unsafe fn record(job: &Job) -> Result<(), String> {
         }
         if second.elapsed() >= Duration::from_secs(1) {
             eprintln!("s {slots} {fresh} {class}");
-            if let Some(c) = turn.next(fresh, job.fps) {
-                class = set_class(c);
-                eprintln!("n prioridade na placa agora {class} ({fresh} imagens novas no último segundo)");
-            }
+            // Windows may take it back.
+            class = take_class(class_wanted);
             (slots, fresh, second) = (0, 0, Instant::now());
         }
         // Late (the wait above took long): goes on from the present.
@@ -647,13 +655,29 @@ mod tests {
         assert_eq!((b.monitor, b.w, b.zero, b.may_realtime), (65537, 3440, 123_456_789_012, true));
     }
 
+    fn play(batches: &[&[(i64, &'static str)]]) -> Vec<&'static str> {
+        let mut held = None;
+        batches
+            .iter()
+            .map(|batch| {
+                let mut now = held.take();
+                for &(ms, f) in *batch {
+                    next_pair(&mut now, &mut held, (ms * 10_000, f));
+                }
+                now.map_or("-", |n| n.1)
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_better_class_stays() {
-        let mut t = Turn::new(HIGH, Some(REALTIME));
-        assert!((0..5).all(|_| t.next(10, 60).is_none()));
-        assert_eq!(t.next(10, 60), Some(REALTIME));
-        assert!((0..6).all(|_| t.next(5, 60).is_none()));
-        assert_eq!(t.next(5, 60), Some(HIGH), "worse: back");
-        assert!((0..200).all(|_| t.next(5, 60).is_none()), "and rests");
+    fn uneven_images_all_get_in() {
+        // Images arriving at each instant: two, none, one, three, none.
+        assert_eq!(play(&[&[(0, "a"), (16, "b")], &[], &[(33, "c")], &[(40, "d"), (46, "e"), (52, "f")], &[]]), ["a", "b", "c", "e", "f"]);
+    }
+
+    #[test]
+    fn a_moving_pointer_does_not_push_out_the_game() {
+        // b' is b again, with the pointer elsewhere: a is waiting and must still be seen.
+        assert_eq!(play(&[&[(0, "z"), (16, "a")], &[(33, "b"), (39, "b'")], &[]]), ["z", "a", "b'"]);
     }
 }

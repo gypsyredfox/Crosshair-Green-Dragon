@@ -779,7 +779,7 @@ impl App {
                 let a = clips::check_alive() | clips::heal(game);
                 let b = clips::auto_watch(&exes);
                 // Capture the user left on comes back by itself if it stopped (driver reset, display change).
-                let c = clips::keep_on() && clips::installed() && !clips::is_running() && !clips::is_paused() && clips::start_buffer()["ok"].as_bool().unwrap_or(false);
+                let c = clips::keep_on() && clips::installed() && !clips::is_running() && !clips::is_paused() && clips::resume_buffer()["ok"].as_bool().unwrap_or(false);
                 BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
                 if a || b || c {
                     sys::emit(json!({"ev":"clipsChanged","state":clips::state()}));
