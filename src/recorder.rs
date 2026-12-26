@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-/// Images on their way to the encoder. With the capture's own four, this is less video memory than FFmpeg took.
-const RING: usize = 8;
-const CAPTURE_BUFFERS: i32 = 4;
+/// Images on their way to the encoder. With the capture's own three, this is less video memory than FFmpeg took.
+const RING: usize = 6;
+const CAPTURE_BUFFERS: i32 = 3;
 const NVIDIA: u32 = 0x10DE;
 
 /// GPU classes as Windows numbers them.
@@ -190,10 +190,15 @@ unsafe fn blank<T>() -> T {
 struct Encoder {
     f: Box<NV_ENCODE_API_FUNCTION_LIST>,
     h: *mut std::ffi::c_void,
-    /// Per ring place: the texture as the encoder knows it, and the buffer its video comes out of.
-    places: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
-    /// Sent and not collected yet, oldest first: ring place and mapped input.
-    busy: VecDeque<(usize, *mut std::ffi::c_void)>,
+    /// Per ring place: the texture as the encoder knows it, the buffer its video comes out of, and the event that says it is ready.
+    places: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void, HANDLE)>,
+    /// Sent and not collected yet, oldest first: ring place, mapped input, and whether it stands on its own.
+    busy: VecDeque<(usize, *mut std::ffi::c_void, bool)>,
+    lost_in_a_row: u32,
+    /// After a loss, the next image must stand on its own.
+    need_key: bool,
+    /// Images that lean on a lost one would come out broken: dropped until the next that stands on its own.
+    skip_to_key: bool,
 }
 
 /// Calls one of the driver's functions; Err says which and why.
@@ -227,7 +232,7 @@ impl Encoder {
         if r != NVENCSTATUS::NV_ENC_SUCCESS {
             return Err(format!("sessão {r:?}"));
         }
-        let mut e = Encoder { f, h, places: vec![], busy: VecDeque::new() };
+        let mut e = Encoder { f, h, places: vec![], busy: VecDeque::new(), lost_in_a_row: 0, need_key: false, skip_to_key: true };
 
         // Same preset, bitrate and options the FFmpeg recorder was tuned with, so clips look and weigh the same.
         let tuning = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY;
@@ -246,7 +251,6 @@ impl Encoder {
         rc.averageBitRate = job.bitrate;
         rc.maxBitRate = job.bitrate;
         rc.vbvBufferSize = job.bitrate;
-        rc.vbvInitialDelay = job.bitrate;
         // These would use the same part of the card the game draws with.
         rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
         rc.set_enableLookahead(0);
@@ -282,6 +286,8 @@ impl Encoder {
         init.frameRateNum = job.fps;
         init.frameRateDen = 1;
         init.enablePTD = 1;
+        // The driver signals each finished image. Asking it instead ("do not wait") ended in false "out of memory" errors.
+        init.enableEncodeAsync = 1;
         init.tuningInfo = tuning;
         init.encodeConfig = cfg;
         nv!(e, nvEncInitializeEncoder, &mut *init);
@@ -299,13 +305,18 @@ impl Encoder {
             let mut b: NV_ENC_CREATE_BITSTREAM_BUFFER = blank();
             b.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
             nv!(e, nvEncCreateBitstreamBuffer, &mut b);
-            e.places.push((r.registeredResource, b.bitstreamBuffer));
+            let ready = windows::Win32::System::Threading::CreateEventW(None, false, false, None).map_err(|x| format!("evento {x}"))?;
+            let mut v: NV_ENC_EVENT_PARAMS = blank();
+            v.version = NV_ENC_EVENT_PARAMS_VER;
+            v.completionEvent = ready.0;
+            nv!(e, nvEncRegisterAsyncEvent, &mut v);
+            e.places.push((r.registeredResource, b.bitstreamBuffer, ready));
         }
         Ok(e)
     }
 
     unsafe fn send(&mut self, place: usize, job: &Job, time: i64, key: bool) -> Result<(), String> {
-        let (texture, out) = self.places[place];
+        let (texture, out, ready) = self.places[place];
         let mut m: NV_ENC_MAP_INPUT_RESOURCE = blank();
         m.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         m.registeredResource = texture;
@@ -318,42 +329,61 @@ impl Encoder {
         p.inputBuffer = m.mappedResource;
         p.bufferFmt = m.mappedBufferFmt;
         p.outputBitstream = out;
+        p.completionEvent = ready.0;
         p.pictureStruct = NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
         p.inputTimeStamp = time as u64;
         p.inputDuration = 1;
         if key {
             p.encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32 | NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32;
         }
-        nv!(self, nvEncEncodePicture, &mut *p);
-        self.busy.push_back((place, m.mappedResource));
+        let r = (self.f.nvEncEncodePicture.ok_or("nvenc sem envio")?)(self.h, &mut *p);
+        if r != NVENCSTATUS::NV_ENC_SUCCESS {
+            let _ = (self.f.nvEncUnmapInputResource.ok_or("nvenc")?)(self.h, m.mappedResource);
+            return Err(format!("nvEncEncodePicture {r:?}"));
+        }
+        self.busy.push_back((place, m.mappedResource, key));
         Ok(())
     }
 
-    /// The oldest image, if its video is ready (or once it is, with `wait`): freed ring place, time and video.
-    unsafe fn collect(&mut self, wait: bool) -> Result<Option<(usize, i64, Vec<u8>)>, String> {
-        let Some(&(place, mapped)) = self.busy.front() else { return Ok(None) };
+    /// The oldest image, if its video is ready (or once it is, with `wait`): freed ring place, and its time and video.
+    /// The video is None when the card could not make it (video memory full for an instant): that image alone is lost.
+    unsafe fn collect(&mut self, wait: bool) -> Result<Option<(usize, Option<(i64, Vec<u8>)>)>, String> {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let Some(&(place, mapped, key)) = self.busy.front() else { return Ok(None) };
+        let (_, buffer, ready) = self.places[place];
+        if WaitForSingleObject(ready, if wait { 5000 } else { 0 }) != WAIT_OBJECT_0 {
+            return if wait { Err("o codificador parou de responder".into()) } else { Ok(None) };
+        }
+        self.busy.pop_front();
         let mut l: Box<NV_ENC_LOCK_BITSTREAM> = Box::new(blank());
         l.version = NV_ENC_LOCK_BITSTREAM_VER;
-        l.outputBitstream = self.places[place].1;
-        l.set_doNotWait(!wait as u32);
+        l.outputBitstream = buffer;
         let r = (self.f.nvEncLockBitstream.ok_or("nvenc sem leitura")?)(self.h, &mut *l);
-        if !wait && matches!(r, NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY | NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY) {
-            return Ok(None);
-        }
-        if r != NVENCSTATUS::NV_ENC_SUCCESS {
-            return Err(format!("nvEncLockBitstream {r:?}"));
-        }
-        // Without waiting, some drivers hand over a buffer still being written: only status 2 is a finished image.
-        if !wait && l.hwEncodeStatus != 2 {
-            nv!(self, nvEncUnlockBitstream, self.places[place].1);
-            return Ok(None);
-        }
-        let video = std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize).to_vec();
-        let time = l.outputTimeStamp as i64;
-        nv!(self, nvEncUnlockBitstream, self.places[place].1);
+        self.skip_to_key &= !key;
+        let made = if r == NVENCSTATUS::NV_ENC_SUCCESS {
+            let video = std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize).to_vec();
+            let time = l.outputTimeStamp as i64;
+            nv!(self, nvEncUnlockBitstream, buffer);
+            self.lost_in_a_row = 0;
+            (!self.skip_to_key).then_some((time, video))
+        } else {
+            self.lost(format!("nvEncLockBitstream {r:?}"))?;
+            None
+        };
         nv!(self, nvEncUnmapInputResource, mapped);
-        self.busy.pop_front();
-        Ok(Some((place, time, video)))
+        Ok(Some((place, made)))
+    }
+
+    /// One image less is nothing; many in a row mean the encoder is gone.
+    fn lost(&mut self, why: String) -> Result<(), String> {
+        self.lost_in_a_row += 1;
+        self.need_key = true;
+        self.skip_to_key = true;
+        if self.lost_in_a_row == 1 {
+            eprintln!("n imagem perdida: {why}");
+        }
+        if self.lost_in_a_row > 30 { Err(why) } else { Ok(()) }
     }
 }
 
@@ -480,7 +510,9 @@ unsafe fn record(job: &Job) -> Result<(), String> {
             }
         }
     });
-    let send = |time: i64, video: &[u8]| tx.try_send(ivf_frame(time, video)).map_err(|_| "ninguém lendo".to_string());
+    // The first image delivered also stands for the instants before it, so picture and sound begin together.
+    let begun = std::cell::Cell::new(false);
+    let send = |time: i64, video: &[u8]| tx.try_send(ivf_frame(if begun.replace(true) { time } else { 0 }, video)).map_err(|_| "ninguém lendo".to_string());
     tx.send(ivf_header(job.w, job.h, job.fps)).map_err(|_| "saída")?;
 
     let clock = Clock::new();
@@ -502,9 +534,11 @@ unsafe fn record(job: &Job) -> Result<(), String> {
                 let _ = old.Close();
             }
         }
-        while let Some((place, time, video)) = enc.collect(false)? {
+        while let Some((place, made)) = enc.collect(false)? {
             free.push(place);
-            send(time, &video)?;
+            if let Some((time, video)) = made {
+                send(time, &video)?;
+            }
         }
         if let Some(f) = &image {
             if f.ContentSize().is_ok_and(|s| s != size) {
@@ -522,9 +556,11 @@ unsafe fn record(job: &Job) -> Result<(), String> {
         // A repeat only fills the gap when the card is not behind; each image carries its time, so a gap is just a longer image.
         if image.is_some() || free.len() > RING / 2 || slot - sent_at >= job.fps as i64 / 2 {
             if free.is_empty() {
-                if let Some((place, time, video)) = enc.collect(true)? {
+                if let Some((place, made)) = enc.collect(true)? {
                     free.push(place);
-                    send(time, &video)?;
+                    if let Some((time, video)) = made {
+                        send(time, &video)?;
+                    }
                 }
             }
             let place = free.pop().ok_or("fila")?;
@@ -541,13 +577,15 @@ unsafe fn record(job: &Job) -> Result<(), String> {
             } else if let Some(l) = last.filter(|l| *l != place) {
                 ctx.CopyResource(&ring[place], &ring[l]);
             }
-            // The first image also stands for the instants before it, so picture and sound begin together.
-            let time = if last.is_none() { 0 } else { slot };
-            let key = time >= key_at;
+            let time = slot;
+            let key = time >= key_at || std::mem::take(&mut enc.need_key);
             if key {
                 key_at = slot.max(1) + job.fps as i64 * 2;
             }
-            enc.send(place, job, time, key)?;
+            if let Err(why) = enc.send(place, job, time, key) {
+                enc.lost(why)?;
+                free.push(place);
+            }
             last = Some(place);
             sent_at = slot;
         }
