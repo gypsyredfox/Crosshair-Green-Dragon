@@ -45,9 +45,74 @@ fn on_size(hwnd: HWND) {
                 let b = border(hwnd);
                 r = RECT { left: b, top: b, right: r.right - b, bottom: r.bottom - b };
             }
+            // Coming back: the page gets ready out of sight, while the window shows how it was.
+            if AWAITING.with(|a| a.get()).is_some_and(|a| a.covered) {
+                let w = r.right + border(hwnd);
+                r.left += w;
+                r.right += w;
+            }
             let _ = ctl.SetBounds(r);
         }
     }
+}
+
+/// The page is being prepared: the window is hidden from view, or covered by the picture of how it was.
+#[derive(Clone, Copy)]
+struct Awaiting {
+    since: std::time::Instant,
+    covered: bool,
+}
+
+thread_local! {
+    /// Since when the picture of the window is being taken, and the page it shows.
+    static PICTURING: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static WHERE: RefCell<String> = const { RefCell::new(String::new()) };
+    static AWAITING: std::cell::Cell<Option<Awaiting>> = const { std::cell::Cell::new(None) };
+    /// How the window looked when the engine was closed. Kept as PNG (a few hundred KB) and opened only to draw it.
+    static COVER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+fn cloak(hwnd: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let v = windows::core::BOOL::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &v as *const _ as *const _, 4);
+    }
+}
+
+/// The page is drawn: now it can be seen. Never a blank window first.
+pub fn painted() {
+    let Some(a) = AWAITING.with(|a| a.take()) else { return };
+    let h = hwnd();
+    if a.covered {
+        on_size(h);
+        COVER.with(|c| *c.borrow_mut() = None);
+    } else {
+        cloak(h, false);
+    }
+}
+
+/// Draws the picture of the last page over the whole window. False when there is none.
+unsafe fn draw_cover(hwnd: HWND, dc: windows::Win32::Graphics::Gdi::HDC) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    COVER.with(|c| {
+        let c = c.borrow();
+        let Some(pm) = c.as_ref().and_then(|png| tiny_skia::Pixmap::decode_png(png).ok()) else { return false };
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
+        let mut px = pm.take();
+        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        let (bg_r, bg_g, bg_b) = BACKGROUND;
+        let brush = CreateSolidBrush(COLORREF(bg_r as u32 | (bg_g as u32) << 8 | (bg_b as u32) << 16));
+        FillRect(dc, &r, brush);
+        let _ = DeleteObject(brush.into());
+        let b = if IsZoomed(hwnd).as_bool() { 0 } else { border(hwnd) };
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(dc, b, b, r.right - 2 * b, r.bottom - 2 * b, 0, 0, w, h, Some(px.as_ptr() as *const _), &info, DIB_RGB_COLORS, SRCCOPY);
+        true
+    })
 }
 
 fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
@@ -105,6 +170,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_NCHITTEST => hit_test(h, lp),
+        WM_ERASEBKGND if draw_cover(h, windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _)) => LRESULT(1),
         // Back in use: before anything is drawn, so there is no blank page.
         WM_ACTIVATE if (wp.0 & 0xFFFF) != 0 => {
             wake();
@@ -131,9 +197,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 }
 
 /// Seconds without the window in use before the interface gives its memory back.
-const REST_AFTER: u32 = 15;
+const REST_AFTER: u32 = 10;
 /// Seconds until the browser engine is closed altogether (the window stays, and the page comes back when it is used).
-const UNLOAD_AFTER: u32 = 60;
+const UNLOAD_AFTER: u32 = 30;
 
 thread_local! {
     static UNUSED_FOR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -146,6 +212,16 @@ thread_local! {
 pub fn rest_when_unused() {
     if !is_open() {
         return;
+    }
+    // A page that never said it was ready is shown anyway.
+    if AWAITING.with(|a| a.get()).is_some_and(|a| a.since.elapsed().as_secs() >= 6) {
+        painted();
+    }
+    // A window wholly covered by a game may never draw its picture: the memory is freed without it.
+    if PICTURING.with(|p| p.get()).is_some_and(|t| t.elapsed().as_secs() >= 3) {
+        PICTURING.with(|p| p.set(None));
+        COVER.with(|c| *c.borrow_mut() = None);
+        finish_unload(&WHERE.with(|w| w.borrow().clone()));
     }
     let h = hwnd();
     if unsafe { GetForegroundWindow() } == h {
@@ -160,7 +236,7 @@ pub fn rest_when_unused() {
         set_resting(true);
     }
     // The page answers "rest" only when nothing would be lost (no editor open, no download, no question pending),
-    // so it is asked again every minute. The test copy is never in front: it only unloads when a test asks.
+    // so it is asked again every half minute. The test copy is never in front: it only unloads when a test asks.
     if n % UNLOAD_AFTER == 0 && (!crate::sys::background() || std::env::var("CGD_TEST_REST").is_ok()) {
         post(r#"{"ev":"mayRest"}"#.into());
     }
@@ -171,6 +247,54 @@ pub fn unload(page: &str) {
     if UNUSED_FOR.with(|u| u.get()) < REST_AFTER {
         return;
     }
+    // First a picture of the window, to show in its place. A minimized one does not draw: it comes back once it is ready.
+    let web = UI.with(|u| u.borrow().webview.clone()).filter(|_| unsafe { !IsIconic(hwnd()).as_bool() });
+    if let (Some(web), Some(stream)) = (web, unsafe { SHCreateMemStream(None) }) {
+        let (at, picture) = (page.to_string(), stream.clone());
+        let done = CapturePreviewCompletedHandler::create(Box::new(move |r| {
+            // Took too long and the engine was closed without it.
+            if PICTURING.with(|p| p.take()).is_none() {
+                return Ok(());
+            }
+            let png = r.ok().and_then(|_| unsafe { read_all(&picture) });
+            COVER.with(|c| *c.borrow_mut() = png);
+            finish_unload(&at);
+            Ok(())
+        }));
+        PICTURING.with(|p| p.set(Some(std::time::Instant::now())));
+        if unsafe { web.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &done) }.is_ok() {
+            WHERE.with(|w| *w.borrow_mut() = page.to_string());
+            return;
+        }
+        PICTURING.with(|p| p.set(None));
+    }
+    COVER.with(|c| *c.borrow_mut() = None);
+    finish_unload(page);
+}
+
+unsafe fn read_all(s: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
+    let mut size = 0u64;
+    s.Seek(0, STREAM_SEEK_END, Some(&mut size)).ok()?;
+    s.Seek(0, STREAM_SEEK_SET, None).ok()?;
+    let mut b = vec![0u8; size as usize];
+    let mut got = 0u32;
+    s.Read(b.as_mut_ptr() as *mut _, size as u32, Some(&mut got)).ok().ok()?;
+    (got as u64 == size && size > 0).then_some(b)
+}
+
+fn finish_unload(page: &str) {
+    // Used again while the picture was being taken: stays.
+    if UNUSED_FOR.with(|u| u.get()) < REST_AFTER {
+        COVER.with(|c| *c.borrow_mut() = None);
+        return;
+    }
+    let h = hwnd();
+    if COVER.with(|c| c.borrow().is_some()) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(h), None, true);
+        }
+    }
     let ctl = UI.with(|u| {
         let mut u = u.borrow_mut();
         u.webview = None;
@@ -180,6 +304,8 @@ pub fn unload(page: &str) {
         UNLOADED.with(|p| *p.borrow_mut() = Some(page.to_string()));
         unsafe {
             let _ = ctl.Close();
+            // What the engine left behind in this process goes back to Windows.
+            let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(windows::Win32::System::Threading::GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 }
@@ -193,6 +319,11 @@ fn wake() {
     if UNUSED_FOR.with(|u| u.replace(0)) >= REST_AFTER {
         let closed = UI.with(|u| u.borrow().controller.is_none()) && UNLOADED.with(|p| p.borrow().is_some());
         if closed {
+            let covered = COVER.with(|c| c.borrow().is_some());
+            AWAITING.with(|a| a.set(Some(Awaiting { since: std::time::Instant::now(), covered })));
+            if !covered {
+                cloak(hwnd(), true);
+            }
             create_view(hwnd());
         } else {
             set_resting(false);
@@ -339,6 +470,9 @@ pub fn open() {
         };
         UI.with(|u| u.borrow_mut().hwnd = hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        // Out of sight until the page is drawn: it opens ready, not as a dark window that fills in later.
+        cloak(hwnd, true);
+        AWAITING.with(|a| a.set(Some(Awaiting { since: std::time::Instant::now(), covered: false })));
         crate::sys::show_window(hwnd, SW_SHOW);
         create_view(hwnd);
     }
@@ -475,6 +609,9 @@ pub fn post(json: String) {
 pub fn close() {
     UNUSED_FOR.with(|u| u.set(0));
     UNLOADED.with(|p| *p.borrow_mut() = None);
+    AWAITING.with(|a| a.set(None));
+    PICTURING.with(|p| p.set(None));
+    COVER.with(|c| *c.borrow_mut() = None);
     let (hwnd, ctl) = UI.with(|u| {
         let mut u = u.borrow_mut();
         u.webview = None;

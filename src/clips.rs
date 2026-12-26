@@ -244,6 +244,8 @@ enum Path_ {
     Cpu,
     /// Windows.Graphics.Capture of the game window alone. Only used by `heal`, while that game fills the screen.
     Win,
+    /// Our own recorder on NVIDIA cards (recorder.rs): FFmpeg only adds the sound and writes the file.
+    Native,
 }
 
 /// Encoders that take Direct3D 11 frames straight from the capture.
@@ -294,12 +296,17 @@ fn scaled_size(s: Screen, h: u32) -> (u32, u32) {
 
 /// The order in which capture paths are tried.
 fn paths_to_try(enc: &str) -> Vec<Path_> {
-    if gpu_capable(enc) {
+    if enc == "h264_nvenc" && NATIVE_FAILS.load(Ordering::SeqCst) < 3 {
+        vec![Path_::Native, Path_::Wgc, Path_::Gpu, Path_::Cpu]
+    } else if gpu_capable(enc) {
         vec![Path_::Wgc, Path_::Gpu, Path_::Cpu]
     } else {
         vec![Path_::Cpu]
     }
 }
+
+/// Times our own recorder did not start, or ended soon after: at three, this session goes on with FFmpeg's.
+static NATIVE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The path that worked last time, so later starts do not retry the ones that failed on this PC.
 static GOOD_PATH: Mutex<Option<(String, Path_)>> = Mutex::new(None);
@@ -342,7 +349,7 @@ fn video_filter(c: &Value, path: Path_) -> String {
     let tags = "setparams=range=tv:colorspace=bt470bg:color_primaries=bt709:color_trc=iec61966-2-1";
     let dda = format!("ddagrab=output_idx=0:framerate={fps}:draw_mouse=1");
     match path {
-        Path_::Wgc | Path_::Win => {
+        Path_::Wgc | Path_::Win | Path_::Native => {
             let s = screen();
             // Captured at the monitor's own rate (never below the clip's fps); "-r" then picks the freshest frame for
             // each output slot, so no slot repeats an image the game had already replaced.
@@ -446,7 +453,7 @@ struct Zero {
     unix: f64,
 }
 
-fn qpc_now() -> u64 {
+pub fn qpc_now() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let (mut c, mut f) = (0i64, 0i64);
     unsafe {
@@ -645,7 +652,7 @@ fn start_audio(source: Source, zero: Zero) -> Option<(u32, u32, std::sync::mpsc:
                 written += gap as u64;
             }
             let _ = out.flush();
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(20));
         }
         let _ = ac.Stop();
     });
@@ -674,6 +681,10 @@ type Progress = Arc<Mutex<std::collections::VecDeque<(Instant, u64, u64)>>>;
 
 struct Capture {
     child: Child,
+    /// Our own recorder, when the picture comes from it.
+    recorder: Option<Child>,
+    /// The pipe its video goes through.
+    picture_pipe: Option<String>,
     audio: Option<Audio>,
     mic: Option<Audio>,
     progress: Progress,
@@ -708,6 +719,14 @@ impl Capture {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
+        if let Some(mut r) = self.recorder.take() {
+            let _ = r.kill();
+            let _ = r.wait();
+        }
+        // Same as the sound below: if FFmpeg never opened the pipe, its thread is still waiting.
+        if let Some(p) = self.picture_pipe.take() {
+            let _ = std::fs::OpenOptions::new().read(true).open(p);
+        }
         for a in [self.audio.take(), self.mic.take()].into_iter().flatten() {
             a.stop.store(true, Ordering::Relaxed);
             // If FFmpeg died before opening the sound pipe, the sound thread is still waiting for it: connect once to release it.
@@ -720,7 +739,7 @@ impl Capture {
         self.progress.lock().ok().and_then(|p| new_images_per_second(&p))
     }
     fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.try_wait(), Ok(None)) && self.recorder.as_mut().is_none_or(|r| matches!(r.try_wait(), Ok(None)))
     }
     fn error(&self) -> String {
         self.err.lock().map(|e| e.trim().chars().rev().take(300).collect::<String>().chars().rev().collect()).unwrap_or_default()
@@ -834,6 +853,7 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
     let c = config();
     let enc = encoder();
     let queue = input_queue_args();
+    let native = path == Path_::Native;
     // PC sound: captured here and handed to FFmpeg through a named pipe (without the pipe, the clip is made without it).
     let zero = Zero::now();
     let open = |s: Source| start_audio(s, zero).and_then(|a| audio_pipe().map(|p| (a, p)));
@@ -853,6 +873,13 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
         args.extend(["-f", "dshow", "-audio_buffer_size", "50", "-i"].iter().map(|s| s.to_string()));
         args.push(format!("audio={m}"));
     }
+    let picture_pipe = if native { Some(audio_pipe().ok_or("canal do vídeo")?) } else { None };
+    let sounds = audio.is_some() as usize + mic.is_some() as usize;
+    if let Some((name, _)) = &picture_pipe {
+        args.extend(queue.iter().map(|s| s.to_string()));
+        // Known format: a short look is enough, so the sound is not kept waiting.
+        args.extend(["-probesize", "500000", "-analyzeduration", "200000", "-f", "ivf", "-i", name].iter().map(|s| s.to_string()));
+    }
     // PC sound and microphone are mixed into one track; either one alone is used as it is.
     let picture = video_filter(&c, path).replace("[v]", &format!(",{}[v]", zero.picture()));
     let (filter, amap) = match (audio.is_some(), mic.is_some()) {
@@ -860,12 +887,24 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
         (true, false) | (false, true) => (picture, Some("0:a".to_string())),
         (false, false) => (picture, None),
     };
-    args.extend(["-filter_complex".to_string(), filter, "-map".into(), "[v]".into()]);
+    if native {
+        // The picture arrives ready; only the two sounds may need mixing.
+        if sounds == 2 {
+            args.extend(["-filter_complex".to_string(), "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]".into()]);
+        }
+        args.extend(["-map".to_string(), format!("{sounds}:v")]);
+    } else {
+        args.extend(["-filter_complex".to_string(), filter, "-map".into(), "[v]".into()]);
+    }
     if let Some(m) = amap {
         args.extend(["-map".to_string(), m]);
         args.extend(["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"].iter().map(|s| s.to_string()));
     }
-    args.extend(enc_args(&enc, &c, path));
+    if native {
+        args.extend(["-c:v", "copy", "-bsf:v", "setts=ts=PTS"].iter().map(|s| s.to_string()));
+    } else {
+        args.extend(enc_args(&enc, &c, path));
+    }
     args.extend(out_args.iter().cloned());
     let mut child = Command::new(ffmpeg())
         .args(&args)
@@ -878,8 +917,26 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
     sys::adopt(&child);
     boost(&child);
     let progress = Progress::default();
+    let mut recorder = None;
+    let pipe_name = picture_pipe.as_ref().map(|p| p.0.clone());
+    if let Some((name, handle)) = picture_pipe {
+        match start_recorder(&c, zero, handle, progress.clone()) {
+            Ok(r) => recorder = Some(r),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Lets go of the thread waiting for FFmpeg on this pipe, if it never opened it.
+                let _ = std::fs::OpenOptions::new().read(true).open(&name);
+                for p in [&audio, &own_mic].into_iter().flatten() {
+                    p.0 .3.stop.store(true, Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        }
+    }
     if let Some(out) = child.stdout.take() {
-        let p = progress.clone();
+        // Of a picture that is only copied, FFmpeg cannot tell the repeats: the recorder itself reports them.
+        let p = if native { Progress::default() } else { progress.clone() };
         let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || follow_progress(out, p));
     }
     let err = Arc::new(Mutex::new(String::new()));
@@ -909,7 +966,69 @@ fn spawn_capture(out_args: &[String], use_mic: bool, path: Path_) -> Result<Capt
         })
     };
     let (audio, mic) = (connect(audio), connect(own_mic));
-    Ok(Capture { child, audio, mic, progress, err })
+    Ok(Capture { child, recorder, picture_pipe: pipe_name, audio, mic, progress, err })
+}
+
+/// Starts "--record" and passes its video on to FFmpeg's pipe.
+fn start_recorder(c: &Value, zero: Zero, pipe: isize, progress: Progress) -> Result<Child, String> {
+    let s = screen();
+    let fps = c["fps"].as_u64().unwrap_or(60) as u32;
+    let (w, h) = match wanted_height(c).filter(|&h| h < s.h) {
+        Some(h) => scaled_size(s, h),
+        None => (s.w & !1, s.h & !1),
+    };
+    let bitrate = enc_args("h264_nvenc", c, Path_::Native).iter().skip_while(|a| *a != "-b:v").nth(1).and_then(|b| b.trim_end_matches('M').parse::<u32>().ok()).unwrap_or(12) * 1_000_000;
+    let job = crate::recorder::Job { monitor: primary_monitor() as isize, fps, w, h, bitrate, zero: zero.qpc, may_realtime: c["gpuMode"] != "balanced" };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = Command::new(exe).args(job.args()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(sys::NO_WINDOW).spawn().map_err(|e| e.to_string())?;
+    sys::adopt(&child);
+    boost(&child);
+    if let Some(mut video) = child.stdout.take() {
+        let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+            use std::os::windows::io::FromRawHandle;
+            let mut out = unsafe {
+                let _ = windows::Win32::System::Pipes::ConnectNamedPipe(windows::Win32::Foundation::HANDLE(pipe as *mut _), None);
+                std::fs::File::from_raw_handle(pipe as *mut _)
+            };
+            let mut b = vec![0u8; 128 * 1024];
+            while let Ok(n) = std::io::Read::read(&mut video, &mut b) {
+                if n == 0 || out.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(log) = child.stderr.take() {
+        let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+            use std::io::BufRead;
+            let (mut slots, mut repeats, mut low, mut said) = (0u64, 0u64, 0u32, None::<Instant>);
+            for line in std::io::BufReader::with_capacity(512, log).lines() {
+                let Ok(line) = line else { break };
+                let Some(rest) = line.strip_prefix("s ") else {
+                    note(&format!("gravador: {}", line.strip_prefix("n ").unwrap_or(&line)));
+                    continue;
+                };
+                let n: Vec<u64> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
+                let &[all, new, class] = n.as_slice() else { continue };
+                slots += all;
+                repeats += all.saturating_sub(new);
+                GPU_PRIORITY.store(class as i32, Ordering::SeqCst);
+                if let Ok(mut p) = progress.lock() {
+                    p.push_back((Instant::now(), slots, repeats));
+                    while p.len() > 6 {
+                        p.pop_front();
+                    }
+                }
+                // For the diagnosis only; a still screen also gives few new images.
+                low = if new * 100 < fps as u64 * 42 { low + 1 } else { 0 };
+                if low == 5 && said.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                    said = Some(Instant::now());
+                    note(&format!("gravador: {new} imagens novas/s de {fps}, prioridade {class}"));
+                }
+            }
+        });
+    }
+    Ok(child)
 }
 
 // ---------- replay buffer and recording ----------
@@ -934,7 +1053,8 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
     let screen = screen_height();
     let mut order = paths_to_try(&enc);
     if let Some((e, p)) = GOOD_PATH.lock().ok().and_then(|g| g.clone()) {
-        if e == enc && order.contains(&p) {
+        // Our own recorder always gets its chance first, while it has not failed too often.
+        if e == enc && order.contains(&p) && order[0] != Path_::Native {
             order.retain(|x| *x != p);
             order.insert(0, p);
         }
@@ -948,16 +1068,32 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
     let mut last = String::new();
     for &path in &order {
         for &mic in mics {
-            let mut cap = spawn_capture(out, mic, path)?;
+            let mut cap = match spawn_capture(out, mic, path) {
+                Ok(c) => c,
+                Err(e) if path == Path_::Native => {
+                    last = e;
+                    NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             std::thread::sleep(Duration::from_millis(1500));
-            if cap.alive() {
+            // Our recorder says once a second what it recorded: silence means it is not working on this PC.
+            let t = Instant::now();
+            while path == Path_::Native && cap.alive() && cap.progress.lock().is_ok_and(|p| p.is_empty()) && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let works = cap.alive() && (path != Path_::Native || cap.progress.lock().is_ok_and(|p| !p.is_empty()));
+            if works {
                 // A path chosen by `heal` is for this game only.
                 if forced().is_none() {
                     if let Ok(mut g) = GOOD_PATH.lock() {
                         *g = Some((enc.clone(), path));
                     }
                 }
-                GPU_PRIORITY.store(gpu_priority(&cap.child), Ordering::SeqCst);
+                if path != Path_::Native {
+                    GPU_PRIORITY.store(gpu_priority(&cap.child), Ordering::SeqCst);
+                }
                 LAST_PATH.store(path as u8, Ordering::SeqCst);
                 let mut notes: Vec<&str> = vec![];
                 if wants_mic && !mic {
@@ -973,12 +1109,19 @@ fn start_capture(out: &[String]) -> Result<(Capture, Option<String>), String> {
             }
             last = cap.error();
             cap.stop();
+            if path == Path_::Native {
+                // With a microphone, it may be the microphone: only the try without it counts.
+                if !mic {
+                    NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                }
+                note(&format!("gravador próprio não iniciou: {last}"));
+            }
         }
     }
     Err(if last.is_empty() { "erro do FFmpeg".into() } else { last })
 }
 
-/// What the running recorder got: GPU class (5 realtime, 4 high, 2 normal, 0 unknown) and capture path (0 Wgc, 1 Gpu, 2 Cpu, 3 Win).
+/// What the running recorder got: GPU class (5 realtime, 4 high, 2 normal, 0 unknown) and capture path (0 Wgc, 1 Gpu, 2 Cpu, 3 Win, 4 Native).
 static GPU_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LAST_PATH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
 
@@ -1478,7 +1621,7 @@ pub fn state() -> Value {
         .map(|s| (s.buffer.is_some(), s.buffer.as_ref().map(|b| b.1.elapsed().as_secs()), s.rec.is_some(), s.rec.as_ref().map(|r| r.1.elapsed().as_secs())))
         .unwrap_or((false, None, false, None));
     let enc = ENCODER.lock().ok().and_then(|g| g.clone());
-    let capture = ["wgc", "dda", "cpu", "win"].get(LAST_PATH.load(Ordering::SeqCst) as usize).copied();
+    let capture = ["wgc", "dda", "cpu", "win", "native"].get(LAST_PATH.load(Ordering::SeqCst) as usize).copied();
     let gpu = GPU_PRIORITY.load(Ordering::SeqCst);
     json!({"installed":installed(),"running":running,"since":since,"recording":recording,"recSince":rec_since,"config":config(),"encoder":enc,
         "capture":capture,"gpuPriority":gpu,"paused":is_paused()})
@@ -1499,7 +1642,11 @@ pub fn check_alive() -> bool {
     if let Ok(mut s) = STATE.lock() {
         if let Some((cap, _)) = s.buffer.as_mut() {
             if stalled || sound_moved || !cap.alive() {
-                if let Some((cap, _)) = s.buffer.take() {
+                if let Some((cap, since)) = s.buffer.take() {
+                    // Ended by itself: a screen that changed size is normal; again and again right after starting is not.
+                    if cap.recorder.is_some() && !sound_moved && (stalled || since.elapsed() < Duration::from_secs(60)) {
+                        NATIVE_FAILS.fetch_add(1, Ordering::SeqCst);
+                    }
                     cap.stop();
                 }
                 changed = true;
@@ -1706,7 +1853,7 @@ mod tests {
 
     #[test]
     fn capture_path_order() {
-        assert_eq!(paths_to_try("h264_nvenc"), vec![Path_::Wgc, Path_::Gpu, Path_::Cpu]);
+        assert_eq!(paths_to_try("h264_nvenc"), vec![Path_::Native, Path_::Wgc, Path_::Gpu, Path_::Cpu]);
         assert_eq!(paths_to_try("h264_amf"), vec![Path_::Wgc, Path_::Gpu, Path_::Cpu]);
         assert_eq!(paths_to_try("h264_qsv"), vec![Path_::Cpu]);
         assert_eq!(paths_to_try("h264_mf"), vec![Path_::Cpu]);

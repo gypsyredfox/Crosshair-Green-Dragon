@@ -1556,6 +1556,7 @@ pub fn on_ui_message(text: &str) {
         }
         Some("exit") => exit_app(),
         Some("minimize") | Some("winClose") => on_window_close(),
+        Some("painted") => webui::painted(),
         Some("rest") => webui::unload(msg["page"].as_str().unwrap_or("library")),
         Some("winDrag") => webui::begin_drag(),
         Some("winMin") => webui::minimize(),
@@ -1780,8 +1781,17 @@ pub fn run() {
             a.refresh();
             a.register_hotkeys();
         });
+        // The crosshair is up; now the window, before anything that reads the disk or the network.
+        let tray_only = std::env::args().any(|x| x == "--tray");
+        if !tray_only && !start_minimized {
+            webui::open();
+        }
         // Known games for the clips auto start (the scan takes a few seconds).
-        std::thread::spawn(|| sys::emit(games::scan()));
+        // After the window is up, so that reading the disk does not slow the opening.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            sys::emit(games::scan());
+        });
         // Capture the user left on starts again right away (also after Windows starts).
         std::thread::spawn(|| {
             if clips::keep_on() && clips::installed() {
@@ -1795,11 +1805,6 @@ pub fn run() {
 
         crate::update::clean_up();
         crate::update::watch();
-
-        let tray_only = std::env::args().any(|x| x == "--tray");
-        if !tray_only && !start_minimized {
-            webui::open();
-        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

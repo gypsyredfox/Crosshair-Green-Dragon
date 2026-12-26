@@ -2,6 +2,7 @@
 
   python tools/release.py 0.1.2 --notes-file .notas/0.1.2.md
   acrescente --dry-run para só compilar e conferir (nada é enviado)
+  --sem-testes pula os testes (só quando o PC não pode ser ocupado, como durante um jogo)
 
 As notas aparecem na tela obrigatória de atualização ("O que mudou"): uma linha por item,
 começando com "- ". Primeiro em português; depois, uma linha "---en---" e a parte em inglês.
@@ -95,7 +96,10 @@ def main():
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     env.setdefault("CARGO_BUILD_JOBS", "4")
     env.pop("CARGO_TARGET_DIR", None)
-    run(["cargo", "test", "-q"], env=env)
+    if "--sem-testes" in a:
+        print("ATENÇÃO: publicado sem rodar os testes (--sem-testes)")
+    else:
+        run(["cargo", "test", "-q"], env=env)
     run(["cargo", "build", "--release"], env=env)
     exe = ROOT / "target" / "release" / "crosshair-green-dragon.exe"
     data = exe.read_bytes()

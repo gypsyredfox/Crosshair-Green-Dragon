@@ -3342,8 +3342,11 @@ function pgTests(){return GDT.show("tests")}
 function stopToolTimer(){}
 
 /* ---------- native events ---------- */
+/* Tells the program the first page is drawn: only then the window shows up. */
+let paintedSent=false;
+function painted(){if(paintedSent)return;paintedSent=true;let done=false;const go=()=>{if(!done){done=true;send("painted")}};requestAnimationFrame(()=>requestAnimationFrame(go));setTimeout(go,300)}
 const handlers={
- init(m){cfg=m.config;displays=m.displays;version=m.version;render()},
+ init(m){cfg=m.config;displays=m.displays;version=m.version;render();painted()},
  status(m){status=m;const p=cfg&&active();if(p){p.x=m.x;p.y=m.y;p.size=m.size;const chg=p.crosshairId!==m.crosshairId;p.crosshairId=m.crosshairId;if(chg)shell()}if(cfg)updateVis()},
  preview(m){const src="data:image/png;base64,"+m.png;if(m.tag==="edit"||m.tag==="play"){if(m.tag==="edit"){pvBusy=false;E.boxes=m.boxes||[];E.parts=m.parts||[]}const i=$("#pv");if(i){i.src=src;E.info={w:m.w,h:m.h,bias:m.bias,z:m.zoom};if(E.fit&&m.tag==="edit"){E.fit=false;const cv=$("#cv"),all=E.boxes.filter(Boolean);if(cv&&all.length){const r=Math.max(...all.flatMap(b=>b.map(Math.abs)),2);const z=clamp(Math.min(cv.clientWidth,cv.clientHeight)*.24/r,1,32);if(Math.abs(z-E.zoom)>.01){E.zoom=z;pushPreview()}}}place()}if(pvAgain&&m.tag==="edit"){pvAgain=false;pushPreview()}}else if(String(m.tag).startsWith("thumb:")){const k=m.tag.slice(6);thumbs.set(k,src);(thumbWait.get(k)||[]).forEach(i=>i.src=src);thumbWait.delete(k)}},
  hit(m){hitHandler(m)},
