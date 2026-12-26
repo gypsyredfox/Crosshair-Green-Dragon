@@ -103,8 +103,39 @@ pub fn overlay_exstyle() -> WINDOW_EX_STYLE {
     if background() { base } else { base | WS_EX_TOPMOST }
 }
 
+/// Whether no visible window of another program covers any part of `h`.
+fn on_top(h: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::IntersectRect;
+    unsafe {
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            return false;
+        }
+        let mut us = RECT::default();
+        if GetWindowRect(h, &mut us).is_err() {
+            return false;
+        }
+        let mut w = h;
+        for _ in 0..200 {
+            w = match GetWindow(w, GW_HWNDPREV) {
+                Ok(p) if !p.is_invalid() => p,
+                _ => return true,
+            };
+            let (mut r, mut both, mut pid) = (RECT::default(), RECT::default(), 0u32);
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            if pid != std::process::id() && IsWindowVisible(w).as_bool() && GetWindowRect(w, &mut r).is_ok() && IntersectRect(&mut both, &us, &r).as_bool() {
+                return false;
+            }
+        }
+        false
+    }
+}
+
 /// Places an overlay above everything; in background mode at the bottom instead, never activated.
 pub fn raise_overlay(h: HWND) {
+    // Already above everything it touches: moving it anyway makes Windows rework the screen under the game each time.
+    if !background() && on_top(h) {
+        return;
+    }
     let z = if background() { HWND_BOTTOM } else { HWND_TOPMOST };
     unsafe {
         let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);

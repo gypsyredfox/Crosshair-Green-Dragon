@@ -87,8 +87,12 @@ unsafe fn set_class(class: i32) -> i32 {
     };
     let set: unsafe extern "system" fn(HANDLE, i32) -> i32 = std::mem::transmute(set);
     let get: unsafe extern "system" fn(HANDLE, *mut i32) -> i32 = std::mem::transmute(get);
-    let _ = set(GetCurrentProcess(), class);
     let mut now = 0;
+    // Asked first: setting it again, even to the same class, makes the card reorganize its queues under the game.
+    if get(GetCurrentProcess(), &mut now) == 0 && now == class {
+        return now;
+    }
+    let _ = set(GetCurrentProcess(), class);
     if get(GetCurrentProcess(), &mut now) == 0 {
         now
     } else {
@@ -460,7 +464,9 @@ unsafe fn record(job: &Job) -> Result<(), String> {
         let _ = m.SetMultithreadProtected(true);
     }
     let dxgi: IDXGIDevice = dev.cast().map_err(e("dxgi"))?;
-    let _ = dxgi.SetGPUThreadPriority(7);
+    // Realtime is already ahead of the game. The highest place inside it would also be ahead of Windows' own drawing of the
+    // screen, and the game would seem to stutter.
+    let _ = dxgi.SetGPUThreadPriority(if class == REALTIME { 0 } else { 7 });
     // Some drivers only take it once the card is open.
     if class != class_wanted {
         class = take_class(class_wanted);
@@ -480,9 +486,9 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, CAPTURE_BUFFERS, size).map_err(e("captura"))?;
     let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item).map_err(e("captura"))?;
     let _ = session.SetIsBorderRequired(false);
-    // Close to every image of a 165 Hz monitor. Asking for only 120 a second lost 4 to 9% of the game's images: its pace
-    // and the monitor's do not match, and now and then two in a row fell outside the limit (measured 2026-12-26).
-    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / (job.fps as i64 * 4)).max(10_000) });
+    // Twice as many images as the clip takes. Each one costs the card a copy of the whole screen, so not all 165 of the
+    // monitor: `held` evens out the ones that arrive in pairs.
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / (job.fps as i64 * 2)).max(10_000) });
     session.StartCapture().map_err(e("captura"))?;
 
     // Writing has a thread of its own: a slow disk does not hold the capture. 20 s behind means nobody is reading.
@@ -512,7 +518,7 @@ unsafe fn record(job: &Job) -> Result<(), String> {
     let mut held: Option<(i64, Direct3D11CaptureFrame)> = None;
     let mut slot = slot_now() + 1;
     let mut key_at = 0i64;
-    let mut sent_at = 0i64;
+    let (mut sent_at, mut new_at) = (0i64, 0i64);
     let (mut slots, mut fresh, mut second) = (0u32, 0u32, Instant::now());
     let began = Instant::now();
     // NVIDIA's driver is known to hang an encoder for good now and then (realtime class, video memory full), inside a call
@@ -563,8 +569,13 @@ unsafe fn record(job: &Job) -> Result<(), String> {
             continue;
         }
         slots += 1;
-        // A repeat only fills the gap when the card is not behind; each image carries its time, so a gap is just a longer image.
-        if image.is_some() || free.len() > RING / 2 || slot - sent_at >= job.fps as i64 / 2 {
+        // A repeat only fills a short gap, when the card is not behind. With the screen still (a menu, the desktop) two images
+        // a second are enough, and the card rests; each image carries its time, so a gap is just a longer image.
+        if image.is_some() {
+            new_at = slot;
+        }
+        let fill = free.len() > RING / 2 && slot - new_at < job.fps as i64 / 4;
+        if image.is_some() || fill || slot - sent_at >= job.fps as i64 / 2 {
             if free.is_empty() {
                 if let Some((place, made)) = enc.collect(true)? {
                     free.push(place);
@@ -604,8 +615,10 @@ unsafe fn record(job: &Job) -> Result<(), String> {
         }
         if second.elapsed() >= Duration::from_secs(1) {
             eprintln!("s {slots} {fresh} {class}");
-            // Windows may take it back.
-            class = take_class(class_wanted);
+            // Windows may take it back. Refused at the start, it is not asked for again.
+            if class == class_wanted {
+                class = take_class(class_wanted);
+            }
             (slots, fresh, second) = (0, 0, Instant::now());
         }
         // Late (the wait above took long): goes on from the present.

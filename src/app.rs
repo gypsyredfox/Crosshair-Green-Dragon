@@ -70,6 +70,7 @@ struct App {
     keys: [bool; 256],
     fire_down: bool,
     aim_down: bool,
+    mouse_on: bool,
     capture: Option<String>,
     reader: input::Reader,
     started: Instant,
@@ -303,6 +304,7 @@ impl App {
     /// Draws and presents one frame, or hides the overlay. Nothing runs here while the crosshair is idle.
     fn refresh(&mut self) {
         self.sync_crosshair();
+        self.sync_mouse();
         self.shared.visible.store(self.should_show(), Ordering::Relaxed);
         if !self.should_show() {
             self.overlay.hide();
@@ -381,6 +383,36 @@ impl App {
             _ => {}
         }
         self.refresh();
+    }
+
+    /// Whether any shortcut or animation in use depends on a mouse button.
+    fn needs_mouse(&self) -> bool {
+        let b = &self.cfg.binds;
+        let m = |x: &Bind| input::is_mouse(x.key);
+        let animated = |t: &str| self.cfg.animations && self.current.layers.iter().any(|l| l.anim.on() && l.anim.trigger == t);
+        self.capture.is_some()
+            || (m(&b.fire) && animated("fire"))
+            || (m(&b.aim) && (animated("aim") || !matches!(b.aim_action.as_str(), "" | "none")))
+            || (b.toggle_enabled && m(&b.toggle))
+            || [&b.reload, &b.spin, &b.next, &b.prev].into_iter().any(m)
+            || self.cfg.crosshairs.iter().any(|c| m(&c.bind))
+            || self.hk_binds.iter().any(|(_, _, vk)| input::is_mouse(*vk))
+    }
+
+    fn sync_mouse(&mut self) {
+        let want = self.needs_mouse();
+        if want != self.mouse_on {
+            self.mouse_on = want;
+            input::listen_mouse(self.ctl, want);
+            if !want {
+                // A button let go from here on would never be seen.
+                for vk in [1, 2, 4, 5, 6] {
+                    self.keys[vk] = false;
+                }
+                self.fire_down &= !input::is_mouse(self.cfg.binds.fire.key);
+                self.aim_down &= !input::is_mouse(self.cfg.binds.aim.key);
+            }
+        }
     }
 
     fn held_mods(&self) -> u8 {
@@ -786,6 +818,7 @@ impl App {
                 }
             });
         }
+        self.sync_mouse();
         self.overlay.top();
         sys::give_back_foreground();
         self.check_foreground();
@@ -1013,7 +1046,10 @@ impl App {
                 self.post_status();
                 self.refresh();
             }
-            "capture" => self.capture = msg["mode"].as_str().map(str::to_string),
+            "capture" => {
+                self.capture = msg["mode"].as_str().map(str::to_string);
+                self.sync_mouse();
+            }
             "cancelCapture" => self.capture = None,
             "sim" => {
                 let down = msg["down"].as_bool().unwrap_or(false);
@@ -1738,6 +1774,7 @@ pub fn run() {
             keys: [false; 256],
             fire_down: false,
             aim_down: false,
+            mouse_on: false,
             capture: None,
             reader: input::Reader::default(),
             started: Instant::now(),

@@ -687,7 +687,7 @@ fn start_audio(source: Source, zero: Zero) -> Option<(u32, u32, std::sync::mpsc:
                 written += gap as u64;
             }
             let _ = out.flush();
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(40));
         }
         let _ = ac.Stop();
     });
@@ -746,6 +746,16 @@ impl Capture {
                     if !matches!(self.child.try_wait(), Ok(None)) {
                         done = true;
                         break;
+                    }
+                    // Now and then it hears the request only after the next picture or sound: with nothing more to come,
+                    // it closes the file at once.
+                    if t.elapsed() > Duration::from_millis(1500) {
+                        if let Some(r) = self.recorder.as_mut() {
+                            let _ = r.kill();
+                        }
+                        for a in [&self.audio, &self.mic].into_iter().flatten() {
+                            a.stop.store(true, Ordering::Relaxed);
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1277,6 +1287,18 @@ fn segments() -> Vec<(PathBuf, std::time::SystemTime)> {
 /// One save at a time: a second press while the first is still writing is ignored.
 static SAVING: AtomicBool = AtomicBool::new(false);
 
+/// How much of a piece still being written can be used: up to where its last picture or sound begins, because that one may
+/// be there only in part and would show as a smear at the end of the clip. None when nothing before it is complete.
+fn whole_pictures(ts: &[u8]) -> Option<usize> {
+    const PACKET: usize = 188;
+    let mut starts = ts.chunks_exact(PACKET).enumerate().rev().filter(|(_, p)| {
+        let pid = (p[1] as u16 & 0x1F) << 8 | p[2] as u16;
+        p[0] == 0x47 && p[1] & 0x40 != 0 && (0x100..0x1000).contains(&pid)
+    });
+    let cut = starts.next()?.0 * PACKET;
+    starts.next().map(|_| cut)
+}
+
 pub fn save_clip() -> Value {
     let running = STATE.lock().map(|s| s.buffer.is_some()).unwrap_or(false);
     if !running {
@@ -1307,6 +1329,16 @@ pub fn save_clip() -> Value {
     // stream, sees both video and sound from the start, and keeps the timeline continuous.
     // Each piece restarts the TS continuity counters, so FFmpeg flags the first packet of each one as damaged;
     // those packets are intact (and are the keyframes), so they must NOT be discarded.
+    let mut segs = segs;
+    let end = seg_dir().join("fim.ts");
+    if let Some(last) = segs.pop() {
+        match std::fs::read(&last.0).ok().and_then(|b| whole_pictures(&b).map(|n| b[..n].to_vec())) {
+            Some(b) if std::fs::write(&end, &b).is_ok() => segs.push((end.clone(), last.1)),
+            // Nothing complete in it yet: the clip ends with the piece before.
+            _ if !segs.is_empty() => {}
+            _ => segs.push(last),
+        }
+    }
     let joined = format!("concat:{}", segs.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>().join("|"));
     let r = Command::new(ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -1840,6 +1872,22 @@ mod tests {
         assert_eq!(pick(&["ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip", "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip", "ffmpeg-n9.1-latest-winarm64-lgpl-shared-9.1.zip", "ffmpeg-n9.1-latest-linux64-lgpl-shared-9.1.tar.xz"]), None);
         assert!(pick_build(&format!("abc  {v91}\n<html>Not found</html>")).is_none());
         assert_eq!(pick_build(&list(&[v81, v91])).unwrap().1, format!("{:064x}", 2));
+    }
+
+    #[test]
+    fn the_clip_never_ends_in_half_a_picture() {
+        let packet = |pid: u16, start: bool| {
+            let mut p = [0u8; 188];
+            (p[0], p[1], p[2]) = (0x47, (pid >> 8) as u8 | if start { 0x40 } else { 0 }, pid as u8);
+            p
+        };
+        let ts = |list: &[(u16, bool)]| list.iter().flat_map(|&(p, s)| packet(p, s)).collect::<Vec<u8>>();
+        // Tables, a picture in two packets, a sound, a picture cut in the middle.
+        let mut b = ts(&[(0, true), (0x1000, true), (0x100, true), (0x100, false), (0x101, true), (0x100, true), (0x100, false)]);
+        b.extend([0x47; 50]);
+        assert_eq!(whole_pictures(&b), Some(5 * 188));
+        assert_eq!(whole_pictures(&ts(&[(0, true), (0x1000, true), (0x100, true), (0x100, false)])), None);
+        assert_eq!(whole_pictures(&[]), None);
     }
 
     #[test]

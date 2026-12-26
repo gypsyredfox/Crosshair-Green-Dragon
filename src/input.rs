@@ -10,9 +10,26 @@ pub enum Event {
     Pad { name: &'static str, down: bool },
 }
 
+/// Mouse buttons, as virtual keys.
+pub fn is_mouse(vk: u32) -> bool {
+    matches!(vk, 1 | 2 | 4 | 5 | 6)
+}
+
+/// Listens to the mouse, or stops. Windows wakes the program for every movement, a thousand times a second or more, so
+/// only while some shortcut or animation needs a button.
+pub fn listen_mouse(hwnd: HWND, on: bool) {
+    let d = if on {
+        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd }
+    } else {
+        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() }
+    };
+    unsafe {
+        let _ = RegisterRawInputDevices(&[d], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
 pub fn register(hwnd: HWND, with_hid_pads: bool) {
     let mut list = vec![
-        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
         RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
     ];
     if with_hid_pads {
