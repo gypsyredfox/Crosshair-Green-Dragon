@@ -1630,10 +1630,6 @@ button.lens:hover{box-shadow:inset 0 0 0 1px rgba(74,222,128,.6);background:radi
 @keyframes gdtRecBlink { 50% { opacity: .45; } }
 .ram-top .ov-st>div{flex:1;min-width:0}.ram-top .ram-bar{max-width:420px}.ram-auto .dm-s{margin:4px 0 12px}.ram-auto .ram-warn{color:#ffbd3b}
 @media (prefers-reduced-motion: reduce) { .clip-rec { animation: none; } }
-.clip-prog { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-.clip-prog-bar { flex: 1; height: 8px; border-radius: 99px; background: var(--track); overflow: hidden; }
-.clip-prog-bar i { display: block; height: 100%; width: 0; background: var(--grad-primary); transition: width .3s ease; }
-.clip-prog span { font-size: 12px; color: var(--muted); min-width: 200px; }
 .clip-folder { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
 .clip-row { display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 10px; cursor: pointer; border: 1px solid transparent; transition: background .15s, border-color .15s; }
 .clip-row:hover { background: rgba(37,208,122,.07); border-color: var(--border); }
@@ -2699,15 +2695,15 @@ function pgSettings(){const P=k=>v=>patch({[k]:v});const p=active();const I=cfg.
    Green Dragon Tweaks' stylesheets, so they look exactly as there; `api` is bridged to this program. */
 const GDT_PENDING={};
 function gdtReq(cmd,payload,ev){return new Promise(res=>{(GDT_PENDING[ev]=GDT_PENDING[ev]||[]).push(res);send(cmd,payload)})}
-const gdtClipListeners=new Set(),gdtProgListeners=new Set();
+const gdtClipListeners=new Set();
 const GDT_API={
  games:{scan:()=>gdtReq("gamesScan",{},"gamesScan"),profiles:()=>gdtReq("gamesProfiles",{},"gamesProfiles"),addExe:()=>gdtReq("gameAddExe",{},"gameAdded"),removeExe:p=>gdtReq("gameRemove",{path:p},"gamesProfiles"),
   setPriority:(exe,on)=>gdtReq("gamePriority",{exe,on},"gamePriority"),setProfile:(exe,p)=>gdtReq("gameSetProfile",{exe,patch:p},"gameProfile"),launch:g=>gdtReq("gameLaunch",{game:g},"gameLaunched"),
   compatState:p=>gdtReq("gameCompat",{path:p},"gameCompat"),setFso:(p,on)=>gdtReq("gameFso",{path:p,on},"gameFso"),setGpu:(p,on)=>gdtReq("gameGpu",{path:p,on},"gameGpu")},
  ram:{state:()=>gdtReq("ramState",{},"ramState"),clear:()=>gdtReq("ramClear",{},"ramCleared"),setConfig:p=>gdtReq("ramConfig",{patch:p},"ramState")},overlay:{state:()=>gdtReq("hudState",{},"hudState").then(m=>Object.assign({},m,{elevated:true})),toggle:()=>gdtReq("hudToggle",{},"hudState").then(m=>({ok:true,open:m.open})),
   setConfig:p=>gdtReq("hudConfig",{patch:p},"hudConfig").then(m=>({ok:true,config:m.config,hotkeyOk:m.hotkeyOk})),installFps:()=>gdtReq("hudInstall",{},"hudInstalled")},
- clips:{state:()=>gdtReq("clipsState",{},"clipsState").then(m=>Object.assign({ok:true,hotkeys:m.hotkeys},m.state)),install:()=>gdtReq("clipsInstall",{},"clipsInstalled"),
-  onProgress:cb=>{gdtProgListeners.add(cb);return()=>gdtProgListeners.delete(cb)},onChanged:cb=>{gdtClipListeners.add(cb);return()=>gdtClipListeners.delete(cb)},
+ clips:{state:()=>gdtReq("clipsState",{},"clipsState").then(m=>Object.assign({ok:true,hotkeys:m.hotkeys},m.state)),
+  onChanged:cb=>{gdtClipListeners.add(cb);return()=>gdtClipListeners.delete(cb)},
   setConfig:p=>gdtReq("clipsConfig",{patch:p},"clipsConfig").then(m=>({ok:true,config:m.state.config,hotkeys:m.hotkeys})),
   toggle:()=>gdtReq("clipsToggle",{},"clipsChanged").then(m=>Object.assign({},m.r||{},m.state)),save:()=>gdtReq("clipsSave",{},"clipSaved").then(m=>m.r),record:()=>gdtReq("clipsRecord",{},"clipRecorded").then(m=>m.r),
   list:()=>gdtReq("clipsList",{},"clipsList").then(m=>({ok:true,items:m.list})),open:f=>{send("clipsOpen",{file:f||""});return Promise.resolve({ok:true})},play:f=>{send("clipsPlay",{file:f});return Promise.resolve({ok:true})},mics:()=>(window.__gdtMics||(window.__gdtMics=gdtReq("clipsMics",{},"clipsMics").catch(e=>{window.__gdtMics=null;throw e}))),chooseFolder:()=>gdtReq("clipsFolder",{},"clipsFolderPicked")}
@@ -3043,29 +3039,10 @@ async function renderClips() {
     if (state.page === 'clips') renderClips();
   });
 
-  // componente de gravação
-  if (!s.installed) {
-    const dl = el('div', 'chart-card clip-card');
-    dl.innerHTML = '<h3>Componente de gravação</h3><p class="ov-p">Para não aumentar o programa, o gravador (FFmpeg, código aberto, licença LGPL) é baixado só agora, uma vez: cerca de 83 MB, da compilação oficial FFmpeg-Builds, com a soma SHA-256 do arquivo conferida.</p><div class="clip-prog hidden"><div class="clip-prog-bar"><i></i></div><span></span></div>';
-    const b = pillBtn('btn btn-primary', ICO.check + '<span>Baixar e ativar Clipes</span>', async () => {
-      b.disabled = true; const pg = dl.querySelector('.clip-prog'); pg.classList.remove('hidden');
-      const off = api.clips.onProgress((p) => {
-        const bar = dl.querySelector('.clip-prog-bar i'), t = dl.querySelector('.clip-prog span');
-        if (p.stage === 'download') { bar.style.width = Math.round(p.p * 100) + '%'; t.textContent = 'Baixando… ' + fmtBytes(p.n) + (p.t ? ' de ' + fmtBytes(p.t) : ''); }
-        else if (p.stage === 'extract') { bar.style.width = '100%'; t.textContent = 'Conferindo e extraindo…'; }
-        else if (p.stage === 'audio') { t.textContent = 'Preparando a captura de áudio…'; }
-      });
-      const r = await api.clips.install(); off();
-      toast(r && r.ok ? 'Clipes pronto para usar' : 'Falhou: ' + ((r && r.error) || 'erro'), r && r.ok ? 'ok' : 'err');
-      renderClips();
-    });
-    dl.appendChild(b); view.appendChild(dl);
-  }
-
   // captura
   const cap = el('div', 'chart-card clip-card clip-cap');
-  const runTxt = s.running ? 'Captura ligada' + (s.encoder ? ' · ' + ({ h264_nvenc: 'NVIDIA NVENC', h264_amf: 'AMD AMF', h264_qsv: 'Intel Quick Sync', h264_mf: 'Media Foundation' }[s.encoder] || s.encoder) : '') : 'Captura desligada';
-  cap.innerHTML = '<div class="ov-st"><span class="ov-dot' + (s.running ? ' on' : '') + '"></span><div><b>' + runTxt + '</b><div class="dm-s">' + (s.installed ? (s.running ? 'Guardando os últimos ' + c.buffer + ' s. Os atalhos funcionam com o jogo aberto.' : 'Ligue a captura para poder salvar os últimos segundos.') : 'Baixe o componente de gravação acima para começar.') + '</div></div></div>' + (s.recording ? '<div class="clip-rec">● GRAVANDO</div>' : '');
+  const runTxt = s.running ? 'Captura ligada' + (s.paused ? ' · pausada fora do jogo' : '') : 'Captura desligada';
+  cap.innerHTML = '<div class="ov-st"><span class="ov-dot' + (s.running ? ' on' : '') + '"></span><div><b>' + runTxt + '</b><div class="dm-s">' + (s.running ? 'Guardando os últimos ' + c.buffer + ' s. Os atalhos funcionam com o jogo aberto.' : 'Ligue a captura para poder salvar os últimos segundos.') + '</div></div></div>' + (s.recording ? '<div class="clip-rec">● GRAVANDO</div>' : '');
   const acts = el('div', 'clip-acts');
   const bOn = pillBtn('btn ' + (s.running ? 'btn-danger' : 'btn-primary'), '<span>' + (s.running ? 'Desligar captura' : 'Ligar captura') + '</span>', async () => {
     bOn.disabled = true; showOverlay(s.running ? 'Desligando a captura...' : 'Ligando a captura...');
@@ -3075,8 +3052,8 @@ async function renderClips() {
   });
   const bSave = pillBtn('btn', '<span>Salvar clipe · ' + hkLabel(c.hkSave) + '</span>', async () => { const r = await api.clips.save(); toast(r && r.ok ? 'Clipe salvo' : 'Falhou: ' + ((r && r.error) || 'erro'), r && r.ok ? 'ok' : 'err'); renderClips(); });
   const bRec = pillBtn('btn', '<span>' + (s.recording ? 'Parar gravação' : 'Gravar') + ' · ' + hkLabel(c.hkRec) + '</span>', async () => { showOverlay(s.recording ? 'Finalizando a gravação...' : 'Iniciando a gravação...'); const r = await api.clips.record(); hideOverlay(); toast(r && r.ok ? (r.recording ? 'Gravando…' : 'Gravação salva') : 'Falhou: ' + ((r && r.error) || 'erro'), r && r.ok ? 'ok' : 'err'); renderClips(); });
-  [bOn, bSave, bRec].forEach(b => { b.disabled = !s.installed; acts.appendChild(b); });
-  bSave.disabled = !s.installed || !s.running;
+  [bOn, bSave, bRec].forEach(b => acts.appendChild(b));
+  bSave.disabled = !s.running;
   cap.appendChild(acts);
   view.appendChild(cap);
 
@@ -3086,7 +3063,7 @@ async function renderClips() {
   cf.appendChild(el('h3', null, 'Configurações'));
   const field = (label, ctl, box) => { const f = el('div', 'ov-field'); f.appendChild(el('div', 'ov-lab', label)); f.appendChild(ctl); (box || cf).appendChild(f); };
   const seg = (opts, cur, onPick) => { const s2 = el('div', 'seg'); opts.forEach(([v, l]) => { const b = el('button', String(v) === String(cur) ? 'active' : '', l); b.onclick = () => { s2.querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b)); onPick(v); }; s2.appendChild(b); }); return s2; };
-  const save = async (p) => { const r = await api.clips.setConfig(p); if (r && r.hotkeys && (!r.hotkeys.save || !r.hotkeys.rec) && s.installed) toast('Um dos atalhos já está em uso por outro programa.', 'err'); return r; };
+  const save = async (p) => { const r = await api.clips.setConfig(p); if (r && r.hotkeys && (!r.hotkeys.save || !r.hotkeys.rec)) toast('Um dos atalhos já está em uso por outro programa.', 'err'); return r; };
   field('Quanto guardar', seg([[15, '15 s'], [30, '30 s'], [60, '1 min'], [120, '2 min'], [180, '3 min'], [300, '5 min']], c.buffer, v => save({ buffer: v })));
   field('Qualidade', seg([['light', 'Leve'], ['balanced', 'Equilibrada'], ['high', 'Alta']], c.quality, v => save({ quality: v })));
   field('Quadros por segundo', seg([[30, '30'], [60, '60']], c.fps, v => save({ fps: v })));
@@ -3096,10 +3073,10 @@ async function renderClips() {
   const mic = el('select', 'gd-select'); mic.style.minWidth = '260px';
   const fillMics = (names) => { mic.innerHTML = ''; [['', 'Nenhum (sem microfone)']].concat(names.map(n => [n, n])).forEach(([v, l]) => { const o = el('option', null, l); o.value = v; mic.appendChild(o); }); if (c.mic && !names.includes(c.mic)) { const o = el('option', null, c.mic + ' (não conectado)'); o.value = c.mic; mic.appendChild(o); } mic.value = c.mic || ''; };
   fillMics(c.mic ? [c.mic] : []);
-  if (s.installed) api.clips.mics().then(r => fillMics((r && r.list) || []));
+  api.clips.mics().then(r => fillMics((r && r.list) || []));
   mic.onchange = () => save({ mic: mic.value });
   field('Microfone', mic);
-  const mbPerMin = { light: 45, balanced: 90, high: 165 }[c.quality] * ({ '720': .45, '1080': 1, '1440': 1.8, orig: 2.6 }[c.res] || 1) * (c.fps / 60);
+  const mbPerMin = { light: 45, balanced: 90, high: 165 }[c.quality] * Math.min(+c.res || 1e9, screen.height * devicePixelRatio) / 1080 * (c.fps / 60);
   cf.appendChild(el('div', 'ov-p', 'O clipe salva os últimos ' + c.buffer + ' s. O buffer ocupa cerca de ' + Math.max(10, Math.round(mbPerMin * c.buffer / 60)) + ' MB no disco, só enquanto a captura está ligada. A captura é da tela inteira (monitor principal).'));
   grid.appendChild(cf);
   const cf2 = el('div', 'chart-card ov-card');
@@ -3128,8 +3105,6 @@ async function renderClips() {
   cf3.appendChild(el('div', 'ov-p', 'Com limite, os clipes e gravações mais antigos deste programa vão para a Lixeira (dá para recuperar) quando a pasta passa do tamanho. Com menos de 2 GB livres no disco, o aviso na tela avisa.'));
   const pz = el('label', 'clean-opt'); pz.appendChild(gchk(!!c.pauseOutsideGames, v => save({ pauseOutsideGames: v }))); pz.appendChild(el('span', null, 'Pausar a captura fora dos jogos (depois de 1 minuto sem jogo na frente; volta sozinha ao voltar ao jogo)'));
   cf3.appendChild(pz);
-  field('Prioridade na placa de vídeo', seg([['max', 'Qualidade máxima'], ['balanced', 'Equilibrado']], c.gpuMode || 'max', v => save({ gpuMode: v })), cf3);
-  cf3.appendChild(el('div', 'ov-p', 'Qualidade máxima dá ao gravador prioridade de tempo real na placa: o clipe fica liso mesmo com a GPU a 100%. Equilibrado usa prioridade alta, que deixa mais folga para o jogo se você notar queda de FPS. Vale a partir da próxima vez que a captura ligar.' + (s.running && s.gpuPriority ? ' Agora: ' + ({ 5: 'tempo real', 4: 'alta', 2: 'normal' }[s.gpuPriority] || s.gpuPriority) + (s.capture ? ' · captura ' + ({ wgc: 'Windows Graphics Capture', dda: 'Desktop Duplication', cpu: 'pela CPU' }[s.capture] || s.capture) : '') + (s.paused ? ' · pausada fora do jogo' : '') + '.' : '')));
   grid.appendChild(cf3);
   view.appendChild(grid);
 
@@ -3325,7 +3300,7 @@ function renderMouseTest() {
 })();
 function gdtFirst(name,m){const q=GDT_PENDING[name];if(q&&q.length){q.shift()(m);return true}return false}
 const TOOL_HANDLERS={};
-["gamesScan","gamesProfiles","gameAdded","gamePriority","gameProfile","gameLaunched","gameCompat","gameFso","gameGpu","hudInstalled","hudConfig","clipsInstalled","clipsConfig","clipsList","clipsFolderPicked","clipsMics"].forEach(n=>TOOL_HANDLERS[n]=m=>{gdtFirst(n,m)});
+["gamesScan","gamesProfiles","gameAdded","gamePriority","gameProfile","gameLaunched","gameCompat","gameFso","gameGpu","hudInstalled","hudConfig","clipsConfig","clipsList","clipsFolderPicked","clipsMics"].forEach(n=>TOOL_HANDLERS[n]=m=>{gdtFirst(n,m)});
 TOOL_HANDLERS.hudState=m=>{if(!gdtFirst("hudState",m))GDT.refresh("overlay")};
 TOOL_HANDLERS.hudHelper=m=>{if(m&&m.ok===false&&m.error)toast(m.error);GDT.refresh("overlay")};
 TOOL_HANDLERS.hudProgress=()=>{};
@@ -3336,7 +3311,6 @@ TOOL_HANDLERS.toastShown=m=>{window.__lastToast=Object.assign({at:Date.now()},m)
 TOOL_HANDLERS.clipsChanged=m=>{if(!gdtFirst("clipsChanged",m))gdtClipListeners.forEach(cb=>cb({}))};
 TOOL_HANDLERS.clipSaved=m=>{if(!gdtFirst("clipSaved",m))gdtClipListeners.forEach(cb=>cb({saved:m.r}))};
 TOOL_HANDLERS.clipRecorded=m=>{if(!gdtFirst("clipRecorded",m))gdtClipListeners.forEach(cb=>cb({record:m.r}))};
-TOOL_HANDLERS.clipsProgress=m=>{const p=m.stage==="download"?{stage:"download",p:m.t?m.n/m.t:0,n:m.n,t:m.t}:{stage:"extract"};gdtProgListeners.forEach(cb=>cb(p))};
 function pgGames(){return GDT.show("games")}
 function pgTests(){return GDT.show("tests")}
 function stopToolTimer(){}

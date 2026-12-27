@@ -162,6 +162,9 @@ pub fn wait_for_old(pid: u32) {
 /// Removes what an earlier update left. The elevated overlay helper can hold the old file a little longer.
 pub fn clean_up() {
     std::thread::spawn(|| {
+        // Up to 0.1.8 clips needed a download, kept here, and left a folder among the temporary files.
+        let _ = std::fs::remove_dir_all(sys::tools_dir().join("ffmpeg"));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cgd-clips-buffer"));
         let Ok(exe) = std::env::current_exe() else { return };
         let old = exe.with_extension("exe.old");
         for _ in 0..40 {

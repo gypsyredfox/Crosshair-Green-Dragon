@@ -63,7 +63,6 @@ struct App {
     saved_hold: bool,
     game_fg: bool,
     /// Window of the game in front, when it fills the recorded (primary) screen.
-    game_hwnd: Option<isize>,
     fg_exe: String,
     auto_from: Option<String>,
     displays: Vec<Display>,
@@ -718,7 +717,6 @@ impl App {
     fn check_foreground(&mut self) {
         let fg = platform::foreground();
         let own = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-        self.game_hwnd = None;
         if fg.exe.is_empty() || fg.exe.eq_ignore_ascii_case(&own) || fg.exe.to_ascii_lowercase().contains("msedgewebview2") {
             return;
         }
@@ -728,7 +726,6 @@ impl App {
         let is_game = listed || heuristic;
         let mut changed = is_game != self.game_fg;
         self.game_fg = is_game;
-        self.game_hwnd = (is_game && fg.on_primary).then_some(fg.hwnd);
         if is_game {
             self.away_since = None;
         } else if self.away_since.is_none() {
@@ -801,17 +798,16 @@ impl App {
         }
         if self.house_ticks % 6 == 0 {
             let exes = self.game_exes.clone();
-            let game = self.game_hwnd;
             std::thread::spawn(move || {
                 // One at a time: a change of capture takes longer than the interval between checks.
                 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                let a = clips::check_alive() | clips::heal(game);
+                let a = clips::check_alive();
                 let b = clips::auto_watch(&exes);
                 // Capture the user left on comes back by itself if it stopped (driver reset, display change).
-                let c = clips::keep_on() && clips::installed() && !clips::is_running() && !clips::is_paused() && clips::resume_buffer()["ok"].as_bool().unwrap_or(false);
+                let c = clips::resume();
                 BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
                 if a || b || c {
                     sys::emit(json!({"ev":"clipsChanged","state":clips::state()}));
@@ -1162,7 +1158,7 @@ impl App {
         let o = hud::config();
         let c = clips::config();
         let overlay = reg(HK_OVERLAY, o["hotkey"].as_str().unwrap_or(""));
-        let (save, rec) = if clips::installed() { (reg(HK_CLIP_SAVE, c["hkSave"].as_str().unwrap_or("")), reg(HK_CLIP_REC, c["hkRec"].as_str().unwrap_or(""))) } else { (false, false) };
+        let (save, rec) = (reg(HK_CLIP_SAVE, c["hkSave"].as_str().unwrap_or("")), reg(HK_CLIP_REC, c["hkRec"].as_str().unwrap_or("")));
         self.hk_binds = binds;
         self.hotkeys = json!({"overlay":overlay,"save":save,"rec":rec});
     }
@@ -1335,7 +1331,6 @@ impl App {
             "hudHelper" => self.start_helper(true),
             // Clipes
             "clipsState" => self.post(json!({"ev":"clipsState","state":clips::state(),"hotkeys":self.hotkeys,"list":clips::list()})),
-            "clipsInstall" => worker(clips::install),
             "clipsConfig" => {
                 let before = clips::config();
                 let c = clips::set_config(&msg["patch"]);
@@ -1352,7 +1347,6 @@ impl App {
                 let changed = ["buffer", "quality", "fps", "res", "audio", "mic"].iter().any(|k| c[k] != before[k]);
                 if changed && clips::state()["running"].as_bool().unwrap_or(false) {
                     worker(|| {
-                        clips::stop_buffer();
                         let r = clips::start_buffer();
                         json!({"ev":"clipsChanged","state":clips::state(),"r":r})
                     });
@@ -1767,7 +1761,6 @@ pub fn run() {
             saved_toggled: false,
             saved_hold: false,
             game_fg: false,
-            game_hwnd: None,
             fg_exe: String::new(),
             auto_from: None,
             displays: platform::displays(),
@@ -1831,7 +1824,7 @@ pub fn run() {
         });
         // Capture the user left on starts again right away (also after Windows starts).
         std::thread::spawn(|| {
-            if clips::keep_on() && clips::installed() {
+            if clips::keep_on() {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 if !clips::is_running() {
                     let r = clips::start_buffer();

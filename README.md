@@ -29,7 +29,7 @@ Uma mira que aparece por cima de qualquer jogo no Windows, em um único executá
 
 Ao fechar a janela, a mira continua ativa, e o ícone fica na bandeja do Windows.
 
-Na primeira vez em **Clipes**, clique em **Baixar e ativar Clipes**: o gravador (cerca de 83 MB) é baixado uma única vez.
+Em **Clipes**, clique em **Ligar captura** e use os atalhos: não há nada para baixar. A imagem é comprimida pelo codificador da própria placa de vídeo (NVIDIA, AMD ou Intel, com o driver em dia).
 
 O Windows pode mostrar um aviso do SmartScreen na primeira abertura, porque o programa não tem assinatura paga. Clique em **Mais informações** e em **Executar assim mesmo**.
 

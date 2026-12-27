@@ -7,11 +7,10 @@ mod games;
 mod hud;
 mod input;
 mod model;
-mod nvenc;
 mod platform;
 mod ram;
-mod recorder;
 mod render;
+mod replay;
 mod server;
 mod sys;
 mod toast;
@@ -33,9 +32,9 @@ fn main() {
         }
         return;
     }
-    // Screen recorder for NVIDIA cards, started by `clips`.
-    if args.get(1).map(String::as_str) == Some("--record") {
-        std::process::exit(recorder::host_main(&args[2..]));
+    // The copy that captures the screen for clips and recordings, started by `clips`.
+    if args.get(1).map(String::as_str) == Some("--replay") {
+        std::process::exit(replay::host_main());
     }
     // Elevated one-shot for "Memória RAM" when the program itself is not administrator.
     if args.get(1).map(String::as_str) == Some("--ram-clear") {

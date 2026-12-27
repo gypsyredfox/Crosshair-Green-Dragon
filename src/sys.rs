@@ -586,7 +586,7 @@ pub fn download(url: &str, dest: &Path, mut progress: impl FnMut(u64, u64)) -> R
 
 /// Small text download (checksum lists).
 pub fn download_text(url: &str) -> Result<String, String> {
-    // One file per call: the update check and the FFmpeg install can run at the same time.
+    // One file per call: two downloads can run at the same time.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let tmp = std::env::temp_dir().join(format!("cgd-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     download(url, &tmp, |_, _| {})?;
