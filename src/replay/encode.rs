@@ -2,7 +2,7 @@
 //! every make. The encoder is a separate circuit; the game's drawing does not pass through it.
 
 use super::h264;
-use super::paint::{borrowed, buffer, heap, readable, transition, Fence};
+use super::paint::{Picture, borrowed, buffer, heap, readable, transition, Fence};
 use std::mem::{size_of, size_of_val};
 use windows::core::{Interface, Result, BOOL};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -24,20 +24,20 @@ pub struct Settings {
 pub trait Encoder: Send {
     /// Compresses one picture, already painted, for a slot of the video. `each` receives what is ready, this one or
     /// earlier ones, in order: slot, whether it starts a group, and its units with their length in front, as in MP4.
-    fn encode(&mut self, picture: &ID3D12Resource, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()>;
+    fn encode(&mut self, picture: &Picture, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()>;
     /// Sequence and picture headers; empty until known.
     fn headers(&self) -> (Vec<u8>, Vec<u8>);
     fn name(&self) -> &'static str;
     /// A picture this encoder can read and the painter can paint.
-    fn surface(&mut self, dev: &ID3D12Device, w: u32, h: u32) -> Result<ID3D12Resource>;
+    fn surface(&mut self, w: u32, h: u32) -> Result<Picture>;
 }
 
 /// The two ways to the card's encoder, best first. Straight through Direct3D 12 on NVIDIA, where it was checked; on the
 /// others the driver's own comes first, because it also writes the headers. `other` = the first one failed while running.
-pub fn best(dev: &ID3D12Device, adapter: &IDXGIAdapter1, s: &Settings, other: bool) -> Result<Box<dyn Encoder>> {
+pub fn best(dev: Option<&ID3D12Device>, screen: &super::screen::Screen, adapter: &IDXGIAdapter1, s: &Settings, other: bool) -> Result<Box<dyn Encoder>> {
     const NVIDIA: u32 = 0x10DE;
-    let direct = || Direct::new(dev, s).map(|e| Box::new(e) as Box<dyn Encoder>);
-    let media = || if s.media_foundation { super::media::Media::new(adapter, s).map(|e| Box::new(e) as Box<dyn Encoder>) } else { Err(DXGI_ERROR_UNSUPPORTED.into()) };
+    let direct = || Direct::new(dev.ok_or(DXGI_ERROR_UNSUPPORTED)?, s).map(|e| Box::new(e) as Box<dyn Encoder>);
+    let media = || if s.media_foundation { super::media::Media::new(screen, adapter, s).map(|e| Box::new(e) as Box<dyn Encoder>) } else { Err(DXGI_ERROR_UNSUPPORTED.into()) };
     let nvidia = unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.VendorId == NVIDIA);
     if (nvidia && !s.media) != other { direct().or_else(|_| media()) } else { media().or_else(|_| direct()) }
 }
@@ -79,6 +79,7 @@ impl Desc {
 }
 
 pub struct Direct {
+    dev: ID3D12Device,
     queue: ID3D12CommandQueue,
     encoder: ID3D12VideoEncoder,
     heap: ID3D12VideoEncoderHeap,
@@ -211,6 +212,7 @@ impl Direct {
             // Half of the raw picture: far more than any picture at these rates.
             let bits_size = (d.size.Width as u64 * d.size.Height as u64 * 3 / 4).next_multiple_of(65536);
             Ok(Direct {
+                dev: dev.clone(),
                 queue,
                 encoder,
                 heap: room,
@@ -250,11 +252,12 @@ impl Encoder for Direct {
     fn name(&self) -> &'static str {
         "Direct3D 12"
     }
-    fn surface(&mut self, dev: &ID3D12Device, _: u32, _: u32) -> Result<ID3D12Resource> {
-        super::paint::texture(dev, self.d.size.Width, self.d.size.Height, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false)
+    fn surface(&mut self, _: u32, _: u32) -> Result<Picture> {
+        super::paint::texture(&self.dev, self.d.size.Width, self.d.size.Height, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false).map(Picture::Twelve)
     }
 
-    fn encode(&mut self, picture: &ID3D12Resource, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()> {
+    fn encode(&mut self, picture: &Picture, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()> {
+        let Picture::Twelve(picture) = picture else { return Err(DXGI_ERROR_UNSUPPORTED.into()) };
         let key = key || self.count == 0;
         if key {
             self.count = 0;

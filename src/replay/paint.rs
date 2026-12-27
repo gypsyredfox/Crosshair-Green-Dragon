@@ -13,10 +13,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::*;
 
-static SHADER: &[u8] = include_bytes!("nv12.cso");
+pub static SHADER: &[u8] = include_bytes!("nv12.cso");
 const LISTS: usize = 8;
 /// Largest pointer Windows hands over is 256x256; two copies, so one can change while the other is read.
-const POINTER_TEXELS: usize = 256 * 256;
+pub const POINTER_TEXELS: usize = 256 * 256;
 
 /// A fence with an event to sleep on.
 pub struct Fence {
@@ -322,6 +322,62 @@ fn layout(sw: u32, sh: u32, rotation: DXGI_MODE_ROTATION, w: u32, h: u32) -> Con
     };
     let same = (sw, sh) == (w, h) && (rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED);
     Constants { uvx, uvy, origin, size: [w, h], tap: [0.25; 2], mode: same as u32, ..Default::default() }
+}
+
+/// The values for the shader as plain words: for the whole picture and, with a pointer to draw, for the second pass and
+/// the blocks it covers.
+#[allow(clippy::type_complexity)]
+pub fn constants(s: &Screen, w: u32, h: u32) -> (Vec<u32>, Option<(Vec<u32>, [u32; 2])>) {
+    let words = |c: &Constants| unsafe { std::slice::from_raw_parts(c as *const _ as *const u32, size_of::<Constants>() / 4) }.to_vec();
+    let mut c = layout(s.width, s.height, s.rotation, w, h);
+    let plain = words(&c);
+    let over = place_pointer(&mut c, &s.pointer, s.width, s.height).map(|(first, count)| {
+        c.first = first;
+        (words(&c), count)
+    });
+    (plain, over)
+}
+
+/// A picture of the video, on the side of the card's interfaces its encoder works with.
+#[derive(Clone)]
+pub enum Picture {
+    Twelve(ID3D12Resource),
+    Eleven(ID3D11Texture2D),
+}
+unsafe impl Send for Picture {}
+
+pub enum Brush {
+    Twelve(Painter),
+    Eleven(super::paint11::Painter11),
+}
+
+impl Brush {
+    pub fn paint(&mut self, s: &Screen, from: &ID3D11Texture2D, to: &Picture) -> Result<u64> {
+        match (self, to) {
+            (Brush::Twelve(p), Picture::Twelve(t)) => p.paint(s, from, t),
+            (Brush::Eleven(p), Picture::Eleven(t)) => p.paint(s, from, t).map(|_| 0),
+            _ => Err(E_FAIL.into()),
+        }
+    }
+    /// Value of the last picture painted, and whether it is finished.
+    pub fn last(&self) -> u64 {
+        if let Brush::Twelve(p) = self { p.fence.last } else { 0 }
+    }
+    pub fn finished(&self) -> bool {
+        if let Brush::Twelve(p) = self { p.fence.wait(p.fence.last, 2000) } else { true }
+    }
+    pub fn forget(&mut self) {
+        match self {
+            Brush::Twelve(p) => p.forget(),
+            Brush::Eleven(p) => p.forget(),
+        }
+    }
+    pub fn removed(&self) -> Result<()> {
+        match self {
+            Brush::Twelve(p) => p.removed(),
+            Brush::Eleven(p) => p.removed(),
+        }
+    }
 }
 
 /// Fills in the pointer and returns the blocks it touches: first one and how many groups to run.

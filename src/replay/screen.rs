@@ -86,7 +86,7 @@ impl Screen {
     pub fn open(adapter: &IDXGIAdapter1, output: &IDXGIOutput) -> Result<Screen> {
         unsafe {
             let (mut d, mut c) = (None, None);
-            D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c))?;
+            D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c))?;
             let r = output.GetDesc()?.DesktopCoordinates;
             let mut s = Screen {
                 device: d.unwrap().cast()?,

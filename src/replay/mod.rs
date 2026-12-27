@@ -10,6 +10,7 @@ mod h264;
 mod media;
 mod mp4;
 mod paint;
+mod paint11;
 mod screen;
 pub mod sound;
 mod store;
@@ -23,10 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use paint::{Brush, Picture};
 use store::{Packet, Store};
 use windows::core::{w, Result, PCSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::Threading::*;
@@ -68,6 +69,8 @@ struct Shared {
     /// Last slot that went through the encoder, or was skipped because nothing changed.
     done: AtomicI64,
     stop: AtomicBool,
+    /// The headers in `format` are the ones the encoder really used.
+    described: AtomicBool,
     pictures: AtomicU64,
     late: AtomicU64,
 }
@@ -153,6 +156,7 @@ pub fn host_main() -> i32 {
         format: Mutex::new(mp4::Format { scale: fps as u32 * UNITS, aac: if sound.0 || !sound.1.is_empty() { sound::CONFIG.to_vec() } else { vec![] }, ..Default::default() }),
         done: AtomicI64::new(-1),
         stop: AtomicBool::new(false),
+        described: AtomicBool::new(false),
         pictures: AtomicU64::new(0),
         late: AtomicU64::new(0),
     });
@@ -298,10 +302,13 @@ fn film(s: &Arc<Shared>, want: &Want, other: bool, size: &mut Option<(u32, u32)>
     let (adapter, output, _) = screen::main_output()?;
     let mut scr = screen::Screen::open(&adapter, &output)?;
     let (w, h) = *size.get_or_insert_with(|| video_size(scr.width, scr.height, want.height));
-    let dev = paint::device(&adapter)?;
-    let mut encoder: Box<dyn Encoder> = encode::best(&dev, &adapter, &Settings { width: w, height: h, fps: s.fps as u32, bitrate: want.bitrate, media: want.media, media_foundation: want.media_foundation }, other)?;
-    let mut painter = paint::Painter::new(&dev, &scr, w, h)?;
-    let surfaces: Vec<ID3D12Resource> = (0..SURFACES).map(|_| encoder.surface(&dev, w, h)).collect::<Result<_>>()?;
+    let dev = paint::device(&adapter).ok();
+    let mut encoder: Box<dyn Encoder> = encode::best(dev.as_ref(), &scr, &adapter, &Settings { width: w, height: h, fps: s.fps as u32, bitrate: want.bitrate, media: want.media, media_foundation: want.media_foundation }, other)?;
+    let surfaces: Vec<Picture> = (0..SURFACES).map(|_| encoder.surface(w, h)).collect::<Result<_>>()?;
+    let mut painter = match (&surfaces[0], &dev) {
+        (Picture::Twelve(_), Some(d)) => Brush::Twelve(paint::Painter::new(d, &scr, w, h)?),
+        _ => Brush::Eleven(paint11::Painter11::new(&scr, w, h)?),
+    };
     let users: Arc<Vec<AtomicU32>> = Arc::new((0..SURFACES).map(|_| AtomicU32::new(0)).collect());
     if let Ok(mut f) = s.format.lock() {
         let (sps, pps) = encoder.headers();
@@ -313,12 +320,17 @@ fn film(s: &Arc<Shared>, want: &Want, other: bool, size: &mut Option<(u32, u32)>
     let (tx, rx) = sync_channel::<Job>(SURFACES * 2);
     let failed = Arc::new(Mutex::new(None));
     let press = {
-        let (s, surfaces, users, failed) = (s.clone(), Send_(surfaces.clone()), users.clone(), failed.clone());
-        let mut painted = paint::Fence::new(&dev)?;
-        painted.fence = painter.fence.fence.clone();
+        let (s, surfaces, users, failed) = (s.clone(), surfaces.clone(), users.clone(), failed.clone());
+        let painted = match (&painter, &dev) {
+            (Brush::Twelve(p), Some(d)) => {
+                let mut f = paint::Fence::new(d)?;
+                f.fence = p.fence.fence.clone();
+                Some(f)
+            }
+            _ => None,
+        };
         std::thread::spawn(move || {
-            let surfaces = surfaces;
-            if let Err(e) = compress(&s, encoder.as_mut(), &rx, &surfaces.0, &users, &painted) {
+            if let Err(e) = compress(&s, encoder.as_mut(), &rx, &surfaces, &users, painted.as_ref()) {
                 *failed.lock().unwrap() = Some(e);
             }
         })
@@ -330,11 +342,8 @@ fn film(s: &Arc<Shared>, want: &Want, other: bool, size: &mut Option<(u32, u32)>
     inner.map_or(r, Err)
 }
 
-struct Send_(Vec<ID3D12Resource>);
-unsafe impl Send for Send_ {}
-
 /// Takes a picture for every slot of the video, at a steady beat.
-fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surfaces: &[ID3D12Resource], users: &[AtomicU32], tx: &SyncSender<Job>, failed: &Mutex<Option<windows::core::Error>>) -> Result<()> {
+fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut Brush, surfaces: &[Picture], users: &[AtomicU32], tx: &SyncSender<Job>, failed: &Mutex<Option<windows::core::Error>>) -> Result<()> {
     let mut task = 0;
     let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
     let timer = Timer::new()?;
@@ -362,7 +371,7 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
             continue;
         };
         // The picture held is still being read until this is reached.
-        if !painter.fence.wait(painter.fence.last, 2000) {
+        if !painter.finished() {
             break Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG.into());
         }
         // On a screen that stands still there is no need to look 60 times a second: Windows wakes this up on a change.
@@ -390,7 +399,7 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
                 match newest {
                     Some(n) if slot - last_sent >= half => {
                         users[n].fetch_add(1, AcqRel);
-                        if tx.send(Job { slot, surface: n, painted: painter.fence.last }).is_err() {
+                        if tx.send(Job { slot, surface: n, painted: painter.last() }).is_err() {
                             break Ok(());
                         }
                         last_sent = slot;
@@ -425,14 +434,14 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
     result
 }
 
-fn compress(s: &Shared, enc: &mut dyn Encoder, rx: &Receiver<Job>, surfaces: &[ID3D12Resource], users: &[AtomicU32], painted: &paint::Fence) -> Result<()> {
+fn compress(s: &Shared, enc: &mut dyn Encoder, rx: &Receiver<Job>, surfaces: &[Picture], users: &[AtomicU32], painted: Option<&paint::Fence>) -> Result<()> {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let (mut last_key, mut since_key) = (i64::MIN / 2, 0);
-    let mut known = false;
+    let mut known = (vec![], vec![]);
     for j in rx {
-        if !painted.wait(j.painted, 3000) {
+        if painted.is_some_and(|f| !f.wait(j.painted, 3000)) {
             return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG.into());
         }
         let key = j.slot - last_key >= s.fps || since_key >= 200;
@@ -455,12 +464,16 @@ fn compress(s: &Shared, enc: &mut dyn Encoder, rx: &Receiver<Job>, surfaces: &[I
         if key {
             (last_key, since_key) = (j.slot, 0);
         }
-        if !known {
-            let (sps, pps) = enc.headers();
-            known = !sps.is_empty() && !pps.is_empty();
-            if let (true, Ok(mut f)) = (known, s.format.lock()) {
-                (f.sps, f.pps) = (sps, pps);
+        // Kept up to date: some drivers announce one header and record with another, and the video would open black.
+        let headers = enc.headers();
+        if headers != known && !headers.0.is_empty() && !headers.1.is_empty() {
+            if let Ok(mut f) = s.format.lock() {
+                (f.sps, f.pps) = headers.clone();
             }
+            known = headers;
+        }
+        if s.pictures.load(Relaxed) > 0 && !known.0.is_empty() {
+            s.described.store(true, Release);
         }
     }
     Ok(())
@@ -533,6 +546,10 @@ fn save(s: &Shared, file: &Path, at: i64, seconds: i64) -> std::result::Result<i
 /// Writes a recording from the store as it grows, a group of pictures at a time, until `end`.
 fn record(s: &Shared, file: &Path, at: i64, end: &AtomicI64) -> std::io::Result<f64> {
     let fail = || std::io::Error::other("interno");
+    let began = Instant::now();
+    while !s.described.load(Acquire) && began.elapsed() < Duration::from_secs(5) && end.load(SeqCst) == i64::MAX {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let format = s.format.lock().map_err(|_| fail())?.clone();
     let mut out = Recording::create(file, format)?;
     let reader = s.store.lock().map_err(|_| fail())?.reader();

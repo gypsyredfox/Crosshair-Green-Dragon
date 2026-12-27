@@ -2,14 +2,13 @@
 //! Windows that do not offer theirs through Direct3D 12 (AMD, older Intel, Windows 10).
 
 use super::encode::{with_lengths, Encoder, Settings};
-use super::paint::Finished;
+use super::paint::{Finished, Picture};
+use super::screen::Screen;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, GUID};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -29,8 +28,6 @@ pub struct Media {
     context: ID3D11DeviceContext4,
     copied: Finished,
     _manager: IMFDXGIDeviceManager,
-    /// Pictures the painter fills, as each side sees them.
-    painted: Vec<(ID3D12Resource, ID3D11Texture2D)>,
     /// The encoder reads from these, in turns.
     ring: Vec<ID3D11Texture2D>,
     fps: i64,
@@ -51,7 +48,7 @@ fn pair(a: u32, b: u32) -> u64 {
 }
 
 impl Media {
-    pub fn new(adapter: &IDXGIAdapter1, s: &Settings) -> Result<Media> {
+    pub fn new(screen: &Screen, adapter: &IDXGIAdapter1, s: &Settings) -> Result<Media> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
@@ -68,7 +65,7 @@ impl Media {
             CoTaskMemFree(Some(list as _));
             let mut last = windows::core::Error::from(DXGI_ERROR_UNSUPPORTED);
             for a in found {
-                match Media::with(&a, adapter, s) {
+                match Media::with(&a, screen, s) {
                     Ok(m) => return Ok(m),
                     Err(e) => {
                         super::note(&format!("codificador do driver recusou {}x{} a {}: {e}", s.width, s.height, s.fps));
@@ -81,10 +78,9 @@ impl Media {
         }
     }
 
-    unsafe fn with(activate: &IMFActivate, adapter: &IDXGIAdapter1, s: &Settings) -> Result<Media> {
-        let (mut device, mut context) = (None, None);
-        D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
-        let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device.ok_or(E_FAIL)?, context.ok_or(E_FAIL)?);
+    unsafe fn with(activate: &IMFActivate, screen: &Screen, s: &Settings) -> Result<Media> {
+        // The same device that receives the screen: the picture never leaves it.
+        let device: ID3D11Device = screen.device().cast()?;
         let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
         let (mut token, mut manager) = (0, None);
         MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -138,10 +134,9 @@ impl Media {
             events: encoder.cast()?,
             api,
             copied: Finished::new(&device.cast()?)?,
-            context: context.cast()?,
+            context: screen.context().clone(),
             device,
             _manager: manager,
-            painted: vec![],
             ring,
             fps: s.fps as i64,
             sent: 0,
@@ -255,22 +250,13 @@ impl Encoder for Media {
         "Media Foundation"
     }
 
-    fn surface(&mut self, dev: &ID3D12Device, w: u32, h: u32) -> Result<ID3D12Resource> {
+    fn surface(&mut self, w: u32, h: u32) -> Result<Picture> {
         let bind = D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_UNORDERED_ACCESS.0;
-        let t = texture(&self.device, w, h, bind as u32, (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32)?;
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe {
-            let handle = t.cast::<IDXGIResource1>()?.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0, None)?;
-            let e = dev.OpenSharedHandle(handle, &mut r);
-            let _ = CloseHandle(handle);
-            e?;
-        }
-        let r = r.ok_or(E_FAIL)?;
-        self.painted.push((r.clone(), t));
-        Ok(r)
+        texture(&self.device, w, h, bind as u32, 0).map(Picture::Eleven)
     }
 
-    fn encode(&mut self, picture: &ID3D12Resource, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()> {
+    fn encode(&mut self, picture: &Picture, slot: i64, key: bool, each: &mut dyn FnMut(i64, bool, &[u8])) -> Result<()> {
+        let Picture::Eleven(from) = picture else { return Err(DXGI_ERROR_UNSUPPORTED.into()) };
         // What was made since the last picture, then a place for this one.
         let began = Instant::now();
         loop {
@@ -284,7 +270,6 @@ impl Encoder for Media {
             std::thread::sleep(Duration::from_millis(1));
         }
         unsafe {
-            let from = &self.painted.iter().find(|p| p.0 == *picture).ok_or(E_FAIL)?.1;
             let to = &self.ring[self.sent % self.ring.len()];
             self.context.CopyResource(to, from);
             self.copied.settle(&self.context)?;
