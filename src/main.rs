@@ -11,6 +11,7 @@ mod model;
 mod platform;
 mod ram;
 mod render;
+mod nvenc;
 mod replay;
 mod server;
 mod sys;

@@ -9,6 +9,7 @@ mod encode;
 mod h264;
 mod media;
 mod mp4;
+mod nv;
 mod paint;
 mod paint11;
 mod screen;
@@ -163,7 +164,7 @@ pub fn host_main() -> i32 {
     let (tx, rx) = sync_channel::<std::result::Result<Value, String>>(1);
     let video = {
         let s = shared.clone();
-        let want = Want { height: cfg["height"].as_u64().map(|h| h as u32), bitrate: cfg["bitrate"].as_u64().unwrap_or(12_000_000), media: cfg["engine"] == "media", media_foundation };
+        let want = Want { height: cfg["height"].as_u64().map(|h| h as u32), bitrate: cfg["bitrate"].as_u64().unwrap_or(12_000_000), media: cfg["engine"] == "media", nvidia: cfg["engine"] != "direct", media_foundation };
         std::thread::spawn(move || keep_filming(&s, &want, tx))
     };
     match rx.recv_timeout(Duration::from_secs(15)) {
@@ -241,6 +242,7 @@ struct Want {
     height: Option<u32>,
     bitrate: u64,
     media: bool,
+    nvidia: bool,
     media_foundation: bool,
 }
 
@@ -299,7 +301,27 @@ impl Drop for Timer {
 }
 
 fn film(s: &Arc<Shared>, want: &Want, other: bool, size: &mut Option<(u32, u32)>, first: &mut Option<SyncSender<std::result::Result<Value, String>>>) -> Result<()> {
-    let (adapter, output, _) = screen::main_output()?;
+    let (adapter, output, desc) = screen::main_output()?;
+    // Straight into NVIDIA's encoder, at normal priority: the game goes first. Anything else keeps the way below.
+    static UNFIT: AtomicBool = AtomicBool::new(false);
+    if want.nvidia && !want.media && !other && !UNFIT.load(Relaxed) {
+        let began = Instant::now();
+        favour(2);
+        match nv::film(s, want, &adapter, &desc, size, first) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                note(&format!("NVIDIA direto: {e}"));
+                favour(5);
+                if began.elapsed() > Duration::from_secs(10) {
+                    return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DRIVER_INTERNAL_ERROR.into());
+                }
+                UNFIT.store(true, Relaxed);
+            }
+        }
+    }
+    if let Ok(mut f) = s.format.lock() {
+        f.colour = [0; 3];
+    }
     let mut scr = screen::Screen::open(&adapter, &output)?;
     let (w, h) = *size.get_or_insert_with(|| video_size(scr.width, scr.height, want.height));
     let dev = paint::device(&adapter).ok();

@@ -1,6 +1,6 @@
 [package]
 name = "crosshair-green-dragon"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Crosshair Green Dragon: overlay de mira leve, em um unico executavel."
 
@@ -17,6 +17,13 @@ windows-numerics = "0.3.1"
 version = "0.62"
 features = [
   "Win32_Foundation",
+  "Foundation",
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Direct3D12",

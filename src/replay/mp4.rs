@@ -15,6 +15,8 @@ pub struct Format {
     pub scale: u32,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
+    /// Primaries, transfer and matrix, as the video says; zeros = BT.709.
+    pub colour: [u16; 3],
     /// AudioSpecificConfig; empty = no sound.
     pub aac: Vec<u8>,
 }
@@ -68,7 +70,7 @@ fn video_entry(f: &Format) -> Vec<u8> {
     if f.sps[1] >= 100 {
         c.extend([0xFD, 0xF8, 0xF8, 0]); // 4:2:0, 8 bits
     }
-    let colour = boxed(b"colr", &[b"nclx", &be16(&[1, 1, 1]), &[0]]);
+    let colour = boxed(b"colr", &[b"nclx", &be16(if f.colour == [0; 3] { &[1; 3] } else { &f.colour }), &[0]]);
     let mut head = vec![0; 6];
     head.extend(be16(&[1, 0, 0]));
     head.extend(be32(&[0, 0, 0]));
@@ -316,7 +318,7 @@ mod tests {
     use super::*;
 
     fn format() -> Format {
-        Format { width: 640, height: 360, scale: 60_000, sps: super::super::h264::sps(640, 360, 60, 31), pps: super::super::h264::pps(true, true), aac: vec![0x11, 0x90] }
+        Format { colour: [0; 3], width: 640, height: 360, scale: 60_000, sps: super::super::h264::sps(640, 360, 60, 31), pps: super::super::h264::pps(true, true), aac: vec![0x11, 0x90] }
     }
     fn find(b: &[u8], n: &[u8]) -> usize {
         b.windows(n.len()).position(|w| w == n).unwrap()
