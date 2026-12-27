@@ -1,6 +1,6 @@
 [package]
 name = "crosshair-green-dragon"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Crosshair Green Dragon: overlay de mira leve, em um unico executavel."
 

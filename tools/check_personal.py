@@ -34,8 +34,13 @@ def words(env):
     return [w.strip() for w in env.get("PERSONAL_WORDS", "").split(",") if w.strip()]
 
 
+# Endereço público do autor, no rodapé do programa: tem um pedaço igual ao dos caminhos de pasta que a lista barra.
+# Só ele inteiro passa.
+PUBLICO = b"https://discord.com/users/1316535684051370056"
+
+
 def scan(data: bytes, ws):
-    low = data.lower()
+    low = data.lower().replace(PUBLICO, b"")
     found = []
     for w in ws:
         for enc in (w.lower().encode("utf-8"), w.lower().encode("utf-16-le")):

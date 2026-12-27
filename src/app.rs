@@ -974,6 +974,9 @@ impl App {
             }
             "updateInstall" => worker(crate::update::install),
             "updatePage" => crate::update::open_page(),
+            "authorPage" => {
+                sys::shell_open("https://discord.com/users/1316535684051370056", None);
+            }
             "patch" => {
                 let previous = self.cfg.clone();
                 if let Ok(mut v) = serde_json::to_value(&self.cfg) {

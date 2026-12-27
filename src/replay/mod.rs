@@ -344,6 +344,8 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
     // The surface with the newest picture, kept to repeat it while the screen stands still.
     let mut newest: Option<usize> = None;
     let (mut last_sent, mut still) = (i64::MIN / 2, 0u32);
+    // For the diagnosis: whatever kept a picture waiting.
+    let (mut reopened, mut said) = (0, 0);
     let result = loop {
         if s.stop.load(Relaxed) {
             break Ok(());
@@ -352,6 +354,7 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
             break Ok(());
         }
         timer.until(s.start_of(slot));
+        let held = Instant::now();
         slot = slot.max(s.slot(now()));
         let Some(free) = (0..surfaces.len()).find(|i| users[*i].load(Acquire) == 0) else {
             s.late.fetch_add(1, Relaxed);
@@ -401,11 +404,18 @@ fn pace(s: &Shared, scr: &mut screen::Screen, painter: &mut paint::Painter, surf
                 if e.is_err() {
                     break e;
                 }
+                // Usually ready again at once (a game took over the screen); long waits are a protected screen.
+                let began = Instant::now();
                 while scr.reopen().is_err() && !s.stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(if began.elapsed() < Duration::from_secs(3) { 15 } else { 250 }));
                 }
+                reopened += 1;
                 still = 0;
             }
+        }
+        if held.elapsed() > Duration::from_millis(300 + patience as u64) && said < 20 {
+            said += 1;
+            note(&format!("captura presa por {} ms (tela reaberta {reopened}x)", held.elapsed().as_millis()));
         }
         slot += 1;
     };

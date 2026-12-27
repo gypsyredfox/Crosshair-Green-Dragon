@@ -13,7 +13,7 @@
 --ink:#e8f2ec;--dim:#8aa497;--faint:#627a6d;
 --phos:#22c55e;--phos-hi:#4ade80;--phos-lo:#16a34a;--tide:#2dd4bf;--alarm:#ef4444;--on-phos:#042814;
 --grad:linear-gradient(135deg,#16a34a 0%,#22c55e 55%,#4ade80 100%);--gradh:linear-gradient(120deg,#4ade80 0%,#2dd4bf 100%);
---r1:6px;--r2:10px;--r3:16px;--ease:cubic-bezier(.23,1,.32,1);
+--foot:30px;--r1:6px;--r2:10px;--r3:16px;--ease:cubic-bezier(.23,1,.32,1);
 --display:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;--text:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
 body{background:radial-gradient(1100px 520px at 78% -12%,rgba(45,212,191,.05),transparent 62%),radial-gradient(900px 520px at -8% 112%,rgba(34,197,94,.06),transparent 60%),var(--bg);color:var(--ink);font:13px/1.5 var(--text);display:flex;flex-direction:column;overflow:hidden;user-select:none;-webkit-font-smoothing:antialiased}
@@ -61,6 +61,8 @@ kbd{font:600 11px var(--text);background:rgba(198,255,220,.05);border:1px solid 
 @media (max-width:1500px){.brand span{display:none}.brand{margin-right:12px}}
 @media (max-width:1180px){#nav button span{display:none}#nav button{padding:0 12px}}
 #body{flex:1;display:flex;min-height:0}
+#foot{flex:none;display:flex;align-items:center;gap:6px;height:var(--foot);padding:0 26px;border-top:1px solid var(--etch);font-size:12px;color:var(--dim)}#foot b{color:var(--ink);font-weight:600}
+#discord{width:24px;height:24px;padding:0;border:0;background:transparent;color:var(--dim)}#discord:hover{color:#7983f5;background:rgba(88,101,242,.14)}#discord svg{width:15px;height:15px;fill:currentColor}
 #m{flex:1;min-width:0;overflow:auto;position:relative}#m>.page{padding:30px 34px 40px;max-width:1080px}
 #m.full{overflow:hidden;display:flex;flex-direction:column}
 .head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:22px;flex-wrap:wrap}.head p{margin-top:5px;color:var(--dim)}
@@ -85,9 +87,9 @@ button.lens:hover{box-shadow:inset 0 0 0 1px rgba(74,222,128,.6);background:radi
 .dd{justify-content:space-between;min-width:96px;background:rgba(0,0,0,.22)}.dd svg{color:var(--faint)}
 #menu{position:fixed;z-index:60;background:#111b15;border:1px solid var(--etch3);border-radius:var(--r2);padding:4px;box-shadow:0 16px 40px rgba(0,0,0,.6);max-height:320px;overflow:auto;min-width:130px;animation:pop .14s var(--ease)}#menu button{width:100%;justify-content:flex-start;background:transparent;border:0;padding:7px 10px;border-radius:var(--r1)}#menu button:hover,#menu button:focus{background:rgba(198,255,220,.07)}#menu button.on{color:var(--phos-hi)}#menu kbd{margin-left:auto}
 @keyframes pop{from{opacity:0;transform:translateY(-3px) scale(.98)}to{opacity:1;transform:none}}
-.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#111b15;border:1px solid var(--etch3);color:var(--ink);padding:8px 16px 8px 14px;border-radius:999px;z-index:70;font-weight:500;box-shadow:0 12px 30px rgba(0,0,0,.55);display:flex;align-items:center;gap:9px;animation:rise .2s var(--ease)}.toast::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--phos-hi);box-shadow:0 0 8px var(--phos-hi)}
+.toast{position:fixed;left:50%;bottom:calc(var(--foot) + 16px);transform:translateX(-50%);background:#111b15;border:1px solid var(--etch3);color:var(--ink);padding:8px 16px 8px 14px;border-radius:999px;z-index:70;font-weight:500;box-shadow:0 12px 30px rgba(0,0,0,.55);display:flex;align-items:center;gap:9px;animation:rise .2s var(--ease)}.toast::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--phos-hi);box-shadow:0 0 8px var(--phos-hi)}
 @keyframes rise{from{opacity:0;transform:translate(-50%,6px)}to{opacity:1;transform:translate(-50%,0)}}
-.upd{position:fixed;inset:52px 0 0;z-index:90;display:flex;align-items:center;justify-content:center;padding:26px;background:radial-gradient(700px 420px at 50% 40%,rgba(34,197,94,.1),transparent 70%),rgba(4,7,5,.94);animation:fade .15s ease-out}
+.upd{position:fixed;inset:52px 0 var(--foot);z-index:90;display:flex;align-items:center;justify-content:center;padding:26px;background:radial-gradient(700px 420px at 50% 40%,rgba(34,197,94,.1),transparent 70%),rgba(4,7,5,.94);animation:fade .15s ease-out}
 .upd>div{width:min(520px,100%);max-height:100%;overflow:auto;padding:30px 32px;background:var(--plate);border:1px solid var(--etch3);border-radius:var(--r3);box-shadow:0 30px 90px rgba(0,0,0,.7)}
 .upd h1{margin:0;font:700 24px/1.2 var(--display)}.upd p{margin:10px 0 0;color:var(--dim)}.upd .v{color:var(--phos-hi);font-weight:600}
 .upd h2{margin:20px 0 6px;font:600 13px var(--text)}.upd ul{margin:0;padding-left:18px;max-height:30vh;overflow:auto}.upd li{margin:4px 0}
@@ -322,6 +324,7 @@ button.lens:hover{box-shadow:inset 0 0 0 1px rgba(74,222,128,.6);background:radi
   <div class="win"><button id="wmin" aria-label="Minimizar"></button><button id="wmax" aria-label="Maximizar"></button><button id="wcls" class="x" aria-label="Fechar"></button></div>
 </div>
 <div id="body"><main id="m"></main></div>
+<footer id="foot"><span id="author"></span><button id="discord"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></button><span id="contact"></span></footer>
 <script type="text/plain" id="gdt-css">
 /* styles.css */
 :host {
@@ -2269,7 +2272,7 @@ kbd {
   </template>
 <script>
 "use strict";
-const EN={"Menu":"Menu","Miras":"Crosshairs","Editor":"Editor","Atalhos":"Keybinds","Posição":"Position","Cursor":"Cursor","Ajustes":"Settings",
+const EN={"Autor":"Author","Sugestões? Entre em contato pelo Discord.":"Suggestions? Get in touch on Discord.","Abrir o perfil do autor no Discord":"Open the author's Discord profile","Menu":"Menu","Miras":"Crosshairs","Editor":"Editor","Atalhos":"Keybinds","Posição":"Position","Cursor":"Cursor","Ajustes":"Settings",
 "Suas miras":"Your crosshairs","Clique em uma mira para usar. Ela aparece sobre o jogo na hora.":"Click a crosshair to use it. It appears over your game instantly.","Buscar":"Search","Favoritas":"Favorites","Importar":"Import","Nova mira":"New crosshair","Editar":"Edit","Duplicar":"Duplicate","Compartilhar":"Share","Excluir":"Delete","Ativa":"Active","Nenhuma mira encontrada.":"No crosshairs found.",
 "Sem título":"Untitled","Arquivo":"File","Novo":"New","Abrir":"Open","Salvar":"Save","Salvar e usar":"Save and use","Desfazer":"Undo","Refazer":"Redo","Camadas":"Layers","Nova camada":"New layer","Camada":"Layer","Mira":"Crosshair","Forma":"Shape","Imagem":"Image","Texto":"Text","Caneta":"Pen","Selecionar":"Select","Retângulo":"Rectangle","Elipse":"Ellipse","Triângulo":"Triangle","Design":"Design","Animar":"Animate","para parar":"to stop",
 "Posição e escala":"Position and scale","Escala":"Scale","Rotação":"Rotation","Opacidade":"Opacity","Linhas":"Lines","Estilo":"Style","Cor":"Color","Comprimento":"Length","Espessura":"Thickness","Espaçamento":"Gap","Desfoque":"Blur","Ponto central":"Center dot","Diâmetro":"Diameter","Círculo":"Circle","Quadrado":"Square","Losango":"Diamond","Contorno":"Outline","Largura":"Width","Altura":"Height","Preenchimento":"Fill","Traço":"Stroke","Conteúdo":"Content","Fonte":"Font","Tamanho":"Size","Trocar imagem":"Change image","Recortar":"Cut",
@@ -2342,7 +2345,7 @@ function thumbImg(c,zoom=2){const k=thumbKey(c)+":"+zoom,img=h("img",{alt:""});i
 /* ---------- shell ---------- */
 const NAV=[["library","Arsenal","target"],["editor","Editor","pen"],["keys","Atalhos","keys"],["position","Calibragem","move"],["cursor","Cursor","arrow"]];
 const NAV2=[["games","Jogos","pad"],["tests","Testes","gauge"]];
-function shell(){const n=$("#nav");n.setAttribute("aria-label",t("Seções"));const tab=([k,l,i])=>h("button",{class:page===k?"on":"","aria-current":page===k?"page":null,title:t(l),onclick:()=>go(k)},ic(i,16),h("span",{},t(l)));n.replaceChildren(...NAV.map(tab),h("i",{class:"nsep"}),...NAV2.map(tab),h("i",{class:"nsep"}),tab(["settings","Ajustes","gear"]));
+function shell(){$("#author").replaceChildren(t("Autor")+": ",h("b",{},"Gypsy Red Fox"));for(const k of["title","aria-label"])$("#discord").setAttribute(k,t("Abrir o perfil do autor no Discord"));$("#discord").onclick=()=>send("authorPage");$("#contact").textContent=t("Sugestões? Entre em contato pelo Discord.");const n=$("#nav");n.setAttribute("aria-label",t("Seções"));const tab=([k,l,i])=>h("button",{class:page===k?"on":"","aria-current":page===k?"page":null,title:t(l),onclick:()=>go(k)},ic(i,16),h("span",{},t(l)));n.replaceChildren(...NAV.map(tab),h("i",{class:"nsep"}),...NAV2.map(tab),h("i",{class:"nsep"}),tab(["settings","Ajustes","gear"]));
  
  const c=active(),x=cfg.crosshairs.find(q=>q.id===c.crosshairId);$("#tile").replaceChildren(x?thumbImg(x):"");$("#tile").title=`${t("Mira ativa")}: ${x?x.name:""}`;$("#sightn").textContent=x?x.name:"";$("#tile").onclick=()=>go("library");updateVis()}
 /* Etched graduation for the Lente: minor ticks every 5°, major every 30°, phosphor marks on the axes, mil dots inside. */
