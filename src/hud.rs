@@ -4,6 +4,7 @@
 //! temperatures from LibreHardwareMonitor (MPL-2.0). Both are downloaded on demand and verified
 //! (Intel signature / pinned SHA-256). They need administrator rights, so they run in a helper started once
 //! per session ("--hud-host"); this process only reads the helper's results and draws.
+use crate::canvas::{Canvas, Ink};
 use crate::platform::hinstance;
 use crate::sys::{self, emit};
 use serde_json::{json, Value};
@@ -16,10 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -519,7 +517,6 @@ pub fn readings() -> Value {
 // ---------- the overlay window ----------
 pub struct HudWindow {
     hwnd: HWND,
-    d2d: ID2D1Factory,
     dw: IDWriteFactory,
     pub visible: bool,
     /// What the panel shows now: the next tick redraws only if this changes.
@@ -536,23 +533,20 @@ unsafe extern "system" fn hud_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 struct Row {
     lab: String,
     val: String,
-    color: D2D1_COLOR_F,
+    color: Ink,
     big: bool,
 }
 
-fn rgb(hex: u32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a }
-}
 
 fn comma(v: f64, d: usize) -> String {
     format!("{v:.d$}").replace('.', ",")
 }
 
-fn level(v: Option<f64>, warn: f64, bad: f64) -> D2D1_COLOR_F {
+fn level(v: Option<f64>, warn: f64, bad: f64) -> Ink {
     match v {
-        Some(x) if x >= bad => rgb(0xf0556f, 1.0),
-        Some(x) if x >= warn => rgb(0xffbd3b, 1.0),
-        _ => rgb(0x52efa3, 1.0),
+        Some(x) if x >= bad => Ink(0xf0556f, 1.0),
+        Some(x) if x >= warn => Ink(0xffbd3b, 1.0),
+        _ => Ink(0x52efa3, 1.0),
     }
 }
 
@@ -564,10 +558,10 @@ fn rows(cfg: &Value, r: &Value) -> (Option<String>, Vec<Row>) {
     let n = |k: &str| s[k].as_f64();
     let mut out = vec![];
     let head = on("game").then(|| f["app"].as_str().filter(|a| !a.is_empty()).unwrap_or("Crosshair Green Dragon").to_string());
-    let green = rgb(0x52efa3, 1.0);
+    let green = Ink(0x52efa3, 1.0);
     if on("fps") || on("frametime") || on("low1") {
         if !r["helper"].as_bool().unwrap_or(false) {
-            out.push(Row { lab: "FPS".into(), val: "requer administrador".into(), color: rgb(0x93b9a6, 1.0), big: false });
+            out.push(Row { lab: "FPS".into(), val: "requer administrador".into(), color: Ink(0x93b9a6, 1.0), big: false });
         } else {
             if on("fps") {
                 out.push(Row { lab: "FPS".into(), val: f["fps"].as_f64().map(|v| format!("{v}")).unwrap_or("—".into()), color: green, big: true });
@@ -646,9 +640,8 @@ impl HudWindow {
                 Some(hinstance()),
                 None,
             )?;
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(HudWindow { hwnd, d2d, dw, visible: false, shown: String::new() })
+            Ok(HudWindow { hwnd, dw, visible: false, shown: String::new() })
         }
     }
 
@@ -687,7 +680,7 @@ impl HudWindow {
 
     /// Draws the panel with the current readings and shows it in the configured corner of the primary monitor.
     pub fn render(&mut self, cfg: &Value, r: &Value) {
-        // Same text, same settings, same screen: nothing to redraw (no Direct2D work, no window update).
+        // Same text, same settings, same screen: nothing to redraw (no drawing, no window update).
         let (head, list) = rows(cfg, r);
         let mut key = format!("{cfg}|{head:?}|{}", unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() });
         for row in &list {
@@ -729,7 +722,7 @@ impl HudWindow {
                 layout: IDWriteTextLayout,
                 x: f32,
                 y: f32,
-                color: D2D1_COLOR_F,
+                color: Ink,
             }
             let mut placed: Vec<Placed> = vec![];
             let (mut w, h);
@@ -740,7 +733,7 @@ impl HudWindow {
                 if let Some(t) = &head_txt {
                     let (tw, th, l) = self.measure(t, &head_f);
                     if let Some(l) = l {
-                        placed.push(Placed { layout: l, x, y: (row_h - th) / 2.0 + pad_y * 0.6, color: rgb(0x2dd4bf, 1.0) });
+                        placed.push(Placed { layout: l, x, y: (row_h - th) / 2.0 + pad_y * 0.6, color: Ink(0x2dd4bf, 1.0) });
                     }
                     x += tw + fs * 1.1;
                 }
@@ -748,7 +741,7 @@ impl HudWindow {
                     let (lw, lh, ll) = self.measure(&r.lab, &lab_f);
                     let (vw, vh, vl) = self.measure(&r.val, if r.big { &big_f } else { &val_f });
                     if let Some(l) = ll {
-                        placed.push(Placed { layout: l, x, y: (row_h - lh) / 2.0 + pad_y * 0.6, color: rgb(0x93b9a6, 1.0) });
+                        placed.push(Placed { layout: l, x, y: (row_h - lh) / 2.0 + pad_y * 0.6, color: Ink(0x93b9a6, 1.0) });
                     }
                     x += lw + fs * 0.45;
                     if let Some(l) = vl {
@@ -764,7 +757,7 @@ impl HudWindow {
                 if let Some(t) = &head_txt {
                     let (tw, th, l) = self.measure(t, &head_f);
                     if let Some(l) = l {
-                        placed.push(Placed { layout: l, x: pad_x, y, color: rgb(0x2dd4bf, 1.0) });
+                        placed.push(Placed { layout: l, x: pad_x, y, color: Ink(0x2dd4bf, 1.0) });
                     }
                     w = w.max(tw);
                     y += th + fs * 0.3;
@@ -774,7 +767,7 @@ impl HudWindow {
                 for ((_, lh, ll), (vw, vh, vl), r) in measured {
                     let rh = line.max(vh);
                     if let Some(l) = ll {
-                        placed.push(Placed { layout: l, x: pad_x, y: y + (rh - lh) / 2.0 + if r.big { fs * 0.12 } else { 0.0 }, color: rgb(0x93b9a6, 1.0) });
+                        placed.push(Placed { layout: l, x: pad_x, y: y + (rh - lh) / 2.0 + if r.big { fs * 0.12 } else { 0.0 }, color: Ink(0x93b9a6, 1.0) });
                     }
                     if let Some(l) = vl {
                         placed.push(Placed { layout: l, x: pad_x + content_w - vw, y: y + (rh - vh) / 2.0, color: r.color });
@@ -796,28 +789,14 @@ impl HudWindow {
             let mut bits = std::ptr::null_mut();
             let dib = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old = SelectObject(mem, dib.into());
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                // On the processor: the card would load its whole driver in here (60 MB) and compete with the game.
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let rt = self.d2d.CreateDCRenderTarget(&props)?;
-            rt.BindDC(mem, &RECT { left: 0, top: 0, right: iw, bottom: ih })?;
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 1.0, top: 1.0, right: iw as f32 - 1.0, bottom: ih as f32 - 1.0 }, radiusX: 11.0 * scale, radiusY: 11.0 * scale };
-            let bg = rt.CreateSolidColorBrush(&rgb(0x050e09, alpha), None)?;
-            rt.FillRoundedRectangle(&rr, &bg);
-            let border = rt.CreateSolidColorBrush(&rgb(0x25d07a, alpha * 0.55), None)?;
-            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            let mut c = Canvas::new(iw, ih)?;
+            let panel = [1.0, 1.0, iw as f32 - 1.0, ih as f32 - 1.0];
+            c.fill_round(panel, 11.0 * scale, Ink(0x050e09, alpha));
+            c.stroke_round(panel, 11.0 * scale, Ink(0x25d07a, alpha * 0.55), 1.0);
             for p in &placed {
-                let b = rt.CreateSolidColorBrush(&p.color, None)?;
-                rt.DrawTextLayout(windows_numerics::Vector2 { X: p.x + 1.0, Y: p.y + 1.0 }, &p.layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                c.text(&p.layout, (p.x + 1.0, p.y + 1.0), p.color)?;
             }
-            let _ = rt.EndDraw(None, None);
+            c.copy_to(bits as *mut u8);
 
             // position: corner of the primary monitor's work area
             let mut wa = RECT::default();

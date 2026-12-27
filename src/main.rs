@@ -2,6 +2,7 @@
 
 mod anim;
 mod app;
+mod canvas;
 mod clips;
 mod games;
 mod hud;

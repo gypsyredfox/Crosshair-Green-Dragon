@@ -3,14 +3,12 @@
 //! It never takes focus, never shows in the taskbar or Alt+Tab, and is left out of screen captures (so it is not
 //! in the clips it announces). It slides in (180 ms), stays, fades out (200 ms), then the window is hidden and its
 //! bitmap freed: outside those few seconds it costs nothing.
+use crate::canvas::{Canvas, Ink};
 use crate::platform::hinstance;
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,7 +43,6 @@ pub struct Notice {
 
 pub struct Toast {
     hwnd: HWND,
-    d2d: ID2D1Factory,
     dw: IDWriteFactory,
     /// Bitmap of the card, kept only while the notice is on screen.
     mem: HDC,
@@ -68,10 +65,6 @@ unsafe extern "system" fn toast_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(h, m, wp, lp),
     }
-}
-
-fn rgb(hex: u32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a }
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -107,11 +100,9 @@ impl Toast {
             let hwnd = CreateWindowExW(crate::sys::overlay_exstyle(), w!("CrosshairGreenDragonToast"), w!("Crosshair Green Dragon Aviso"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinstance()), None)?;
             // Capture exclusion follows the overlay's "hide from recordings" option (set_hidden_from_capture).
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             Ok(Toast {
                 hwnd,
-                d2d,
                 dw,
                 mem: HDC::default(),
                 dib: HBITMAP::default(),
@@ -271,83 +262,65 @@ impl Toast {
                 self.old = SelectObject(self.mem, self.dib.into());
                 self.size = (w, h);
             }
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                // On the processor: the card would load its whole driver in here (60 MB) and compete with the game.
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let rt = self.d2d.CreateDCRenderTarget(&props)?;
-            rt.BindDC(self.mem, &RECT { left: 0, top: 0, right: w, bottom: h })?;
-            rt.BeginDraw();
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let mut c = Canvas::new(w, h)?;
             let (wf, hf) = (w as f32, h as f32);
             // card
-            let card = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.5, top: 0.5, right: wf - 0.5, bottom: hf - 0.5 }, radiusX: 12.0 * s, radiusY: 12.0 * s };
-            rt.FillRoundedRectangle(&card, &rt.CreateSolidColorBrush(&rgb(0x111312, 0.94), None)?);
-            rt.DrawRoundedRectangle(&card, &rt.CreateSolidColorBrush(&rgb(accent, 0.55), None)?, 1.0 * s.max(1.0), None);
+            let card = [0.5, 0.5, wf - 0.5, hf - 0.5];
+            c.fill_round(card, 12.0 * s, Ink(0x111312, 0.94));
+            c.stroke_round(card, 12.0 * s, Ink(accent, 0.55), 1.0 * s.max(1.0));
             // thin accent bar on the leading edge
-            let bar = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 6.0 * s, top: 14.0 * s, right: 9.0 * s, bottom: hf - 14.0 * s }, radiusX: 1.5 * s, radiusY: 1.5 * s };
-            rt.FillRoundedRectangle(&bar, &rt.CreateSolidColorBrush(&rgb(accent, 0.95), None)?);
+            c.fill_round([6.0 * s, 14.0 * s, 9.0 * s, hf - 14.0 * s], 1.5 * s, Ink(accent, 0.95));
             // icon tile
             let ic = (if short { 34.0 } else { 42.0 }) * s;
             let (ix, iy) = (18.0 * s, (hf - ic) / 2.0);
-            let tile = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: ix, top: iy, right: ix + ic, bottom: iy + ic }, radiusX: 10.0 * s, radiusY: 10.0 * s };
-            rt.FillRoundedRectangle(&tile, &rt.CreateSolidColorBrush(&rgb(icon_bg, 0.16), None)?);
-            let pen = rt.CreateSolidColorBrush(&rgb(accent, 1.0), None)?;
+            c.fill_round([ix, iy, ix + ic, iy + ic], 10.0 * s, Ink(icon_bg, 0.16));
+            let pen = Ink(accent, 1.0);
             let (cx, cy) = (ix + ic / 2.0, iy + ic / 2.0);
             let u = ic / 42.0;
             let stroke = 2.0 * s;
-            let v = |x: f32, y: f32| windows_numerics::Vector2 { X: cx + x * u, Y: cy + y * u };
+            let v = |x: f32, y: f32| (cx + x * u, cy + y * u);
             match n.kind {
                 Kind::Info => {
                     // crosshair glyph
-                    let r = 9.0 * u;
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: v(0.0, 0.0), radiusX: r, radiusY: r }, &pen, stroke, None);
+                    c.stroke_circle(v(0.0, 0.0), 9.0 * u, pen, stroke);
                     for (a, b) in [((0.0, -14.0), (0.0, -5.0)), ((0.0, 5.0), (0.0, 14.0)), ((-14.0, 0.0), (-5.0, 0.0)), ((5.0, 0.0), (14.0, 0.0))] {
-                        rt.DrawLine(v(a.0, a.1), v(b.0, b.1), &pen, stroke, None);
+                        c.line(v(a.0, a.1), v(b.0, b.1), pen, stroke);
                     }
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: v(0.0, 0.0), radiusX: 1.8 * u, radiusY: 1.8 * u }, &pen);
+                    c.fill_circle(v(0.0, 0.0), 1.8 * u, pen);
                 }
                 _ => {
                     // camera: body, lens, viewfinder bump
-                    let body = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - 12.0 * u, top: cy - 7.0 * u, right: cx + 12.0 * u, bottom: cy + 9.0 * u }, radiusX: 3.0 * u, radiusY: 3.0 * u };
-                    rt.DrawRoundedRectangle(&body, &pen, stroke, None);
-                    rt.DrawLine(v(-5.0, -7.0), v(-3.0, -10.5), &pen, stroke, None);
-                    rt.DrawLine(v(-3.0, -10.5), v(3.0, -10.5), &pen, stroke, None);
-                    rt.DrawLine(v(3.0, -10.5), v(5.0, -7.0), &pen, stroke, None);
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: v(0.0, 1.0), radiusX: 4.6 * u, radiusY: 4.6 * u }, &pen, stroke, None);
+                    c.stroke_round([cx - 12.0 * u, cy - 7.0 * u, cx + 12.0 * u, cy + 9.0 * u], 3.0 * u, pen, stroke);
+                    c.line(v(-5.0, -7.0), v(-3.0, -10.5), pen, stroke);
+                    c.line(v(-3.0, -10.5), v(3.0, -10.5), pen, stroke);
+                    c.line(v(3.0, -10.5), v(5.0, -7.0), pen, stroke);
+                    c.stroke_circle(v(0.0, 1.0), 4.6 * u, pen, stroke);
                     // badge: check (saved), dot (recording), "!" (error)
                     let (bx, by, br) = (11.0, 10.0, 7.0);
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: v(bx, by), radiusX: br * u, radiusY: br * u }, &rt.CreateSolidColorBrush(&rgb(0x111312, 1.0), None)?);
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: v(bx, by), radiusX: (br - 1.2) * u, radiusY: (br - 1.2) * u }, &pen);
-                    let ink = rt.CreateSolidColorBrush(&rgb(0x0b0d0c, 1.0), None)?;
+                    c.fill_circle(v(bx, by), br * u, Ink(0x111312, 1.0));
+                    c.fill_circle(v(bx, by), (br - 1.2) * u, pen);
+                    let ink = Ink(0x0b0d0c, 1.0);
                     match n.kind {
                         Kind::Ok => {
                             // the check draws itself: first leg, then the long leg
-                            let (a, b, c) = ((bx - 3.2, by + 0.2), (bx - 0.8, by + 2.6), (bx + 3.4, by - 2.4));
-                            let l1 = (b.0 - a.0).hypot(b.1 - a.1);
-                            let l2 = (c.0 - b.0).hypot(c.1 - b.1);
+                            let (p, q, r) = ((bx - 3.2, by + 0.2), (bx - 0.8, by + 2.6), (bx + 3.4, by - 2.4));
+                            let l1 = (q.0 - p.0).hypot(q.1 - p.1);
+                            let l2 = (r.0 - q.0).hypot(r.1 - q.1);
                             let d = check.clamp(0.0, 1.0) * (l1 + l2);
                             let st = 1.9 * s;
                             if d > 0.0 {
                                 let k = (d / l1).min(1.0);
-                                rt.DrawLine(v(a.0, a.1), v(a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k), &ink, st, None);
+                                c.line(v(p.0, p.1), v(p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k), ink, st);
                             }
                             if d > l1 {
                                 let k = ((d - l1) / l2).min(1.0);
-                                rt.DrawLine(v(b.0, b.1), v(b.0 + (c.0 - b.0) * k, b.1 + (c.1 - b.1) * k), &ink, st, None);
+                                c.line(v(q.0, q.1), v(q.0 + (r.0 - q.0) * k, q.1 + (r.1 - q.1) * k), ink, st);
                             }
                         }
-                        Kind::Rec => {
-                            rt.FillEllipse(&D2D1_ELLIPSE { point: v(bx, by), radiusX: 2.6 * u, radiusY: 2.6 * u }, &ink);
-                        }
+                        Kind::Rec => c.fill_circle(v(bx, by), 2.6 * u, ink),
                         _ => {
-                            rt.DrawLine(v(bx, by - 3.6), v(bx, by + 0.8), &ink, 2.0 * s, None);
-                            rt.FillEllipse(&D2D1_ELLIPSE { point: v(bx, by + 3.2), radiusX: 1.1 * u, radiusY: 1.1 * u }, &ink);
+                            c.line(v(bx, by - 3.6), v(bx, by + 0.8), ink, 2.0 * s);
+                            c.fill_circle(v(bx, by + 3.2), 1.1 * u, ink);
                         }
                     }
                 }
@@ -368,12 +341,13 @@ impl Toast {
             let sub = if n.sub.is_empty() { None } else { Some(lay(&n.sub, &sub_f)?) };
             let total = th + sub.as_ref().map_or(0.0, |s2| s2.1 + 1.0 * s);
             let ty = (hf - total) / 2.0;
-            let title_col = if n.kind == Kind::Error { 0xffb4b4 } else { 0xeaf4ee };
-            rt.DrawTextLayout(windows_numerics::Vector2 { X: tx, Y: ty }, &tl, &rt.CreateSolidColorBrush(&rgb(title_col, 1.0), None)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            c.text(&tl, (tx, ty), Ink(if n.kind == Kind::Error { 0xffb4b4 } else { 0xeaf4ee }, 1.0))?;
             if let Some((sl, _)) = &sub {
-                rt.DrawTextLayout(windows_numerics::Vector2 { X: tx, Y: ty + th + 1.0 * s }, sl, &rt.CreateSolidColorBrush(&rgb(0x93b9a6, 1.0), None)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                c.text(sl, (tx, ty + th + 1.0 * s), Ink(0x93b9a6, 1.0))?;
             }
-            rt.EndDraw(None, None)?;
+            // Windows may still be using this memory from the previous picture.
+            let _ = GdiFlush();
+            c.copy_to(self.bits);
             // position: corner of the primary monitor's work area, 24 px from the edges
             let mut wa = RECT::default();
             let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -394,10 +368,6 @@ impl Toast {
     fn dump(&self) {
         if self.bits.is_null() {
             return;
-        }
-        // Drawing through a DC is batched by GDI: flush it before reading the bitmap's memory.
-        unsafe {
-            let _ = GdiFlush();
         }
         let (w, h) = (self.size.0 as u32, self.size.1 as u32);
         let src = unsafe { std::slice::from_raw_parts(self.bits, (w * h * 4) as usize) };
