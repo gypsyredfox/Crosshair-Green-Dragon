@@ -3,7 +3,7 @@
 //! exists, the window shows a screen that only leaves by updating: closing the window then ends the program.
 use crate::sys::{self, emit};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -112,7 +112,7 @@ fn swap() -> Result<(), String> {
         return Err("O programa já está na versão mais nova.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (new, old) = (exe.with_extension("exe.new"), exe.with_extension("exe.old"));
+    let new = exe.with_extension("exe.new");
     let url = format!("https://github.com/{REPO}/releases/download/v{}/{ASSET}", r.version);
     let got = sys::download(&url, &new, |n, t| emit(json!({"ev":"updateProgress","n":n,"t":t})));
     let checked = got.and_then(|h| {
@@ -127,7 +127,7 @@ fn swap() -> Result<(), String> {
         return Err(e);
     }
     // Windows lets a running EXE be renamed, not overwritten.
-    let _ = std::fs::remove_file(&old);
+    let old = free_name(&exe);
     if let Err(e) = std::fs::rename(&exe, &old) {
         let _ = std::fs::remove_file(&new);
         return Err(format!("Não consegui trocar o programa: {e}"));
@@ -140,6 +140,15 @@ fn swap() -> Result<(), String> {
         return Err(format!("Não consegui abrir a versão nova: {e}"));
     }
     Ok(())
+}
+
+/// Names the replaced program can take. More than one, because an earlier one may still be running under the first.
+fn old_names(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (0..10).map(|n| exe.with_extension(if n == 0 { "exe.old".to_string() } else { format!("exe.old{n}") }))
+}
+
+fn free_name(exe: &Path) -> PathBuf {
+    old_names(exe).find(|p| !p.exists() || std::fs::remove_file(p).is_ok()).unwrap_or_else(|| exe.with_extension("exe.old"))
 }
 
 fn starts_with_mz(p: &Path) -> bool {
@@ -166,9 +175,8 @@ pub fn clean_up() {
         let _ = std::fs::remove_dir_all(sys::tools_dir().join("ffmpeg"));
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cgd-clips-buffer"));
         let Ok(exe) = std::env::current_exe() else { return };
-        let old = exe.with_extension("exe.old");
         for _ in 0..40 {
-            if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            if old_names(&exe).filter(|p| p.exists()).all(|p| std::fs::remove_file(p).is_ok()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -184,6 +192,21 @@ pub fn open_page() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_use_is_skipped() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("cgd-test-{}-old", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("1. My Program.exe");
+        assert_eq!(free_name(&exe), d.join("1. My Program.exe.old"));
+        // Held without permission to delete, as Windows does with a program that is running.
+        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(1).open(d.join("1. My Program.exe.old")).unwrap();
+        assert_eq!(free_name(&exe), d.join("1. My Program.exe.old1"));
+        drop(held);
+        assert_eq!(free_name(&exe), d.join("1. My Program.exe.old"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn versions_compare_by_number() {
